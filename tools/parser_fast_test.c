@@ -332,6 +332,43 @@ static void benchmark(void)
 	}
 }
 
+#ifndef PARSER_BASELINE
+static void regressions(void)
+{
+	/* UTF-8 C1 codepoints inside OSC/STR must not prematurely terminate
+	 * ESC_STR and leak the remainder of the sequence onto the screen. */
+	feed("\033c");
+	tresize(41, 10);
+	feed("\033[1;1H"
+	     "\033]8;id=1;file:///tmp/\xef\xbf\xbd\xc2\x8d" "leaked.docx\033\\"
+	     "OK"
+	     "\033]8;;\033\\"
+	     "\033]8;id=2;file:///tmp/\xc2\x9c" "also-leaked\033\\"
+	     "!"
+	     "\033]8;;\033\\");
+	assert(term.esc == 0);
+	assert(term.c.y == 0 && term.c.x == 3);
+	assert(term.line[0][0].u == 'O');
+	assert(term.line[0][1].u == 'K');
+	assert(term.line[0][2].u == '!');
+	assert(term.line[0][3].u == ' ');
+
+	/* Non-UTF-8 mode still honors 8-bit ST (0x9c) to end OSC strings. */
+	feed("\033%@\033]2;latin1\x9c" "X\033%G");
+	assert(term.esc == 0);
+	assert(term.c.y == 0 && term.c.x == 4);
+	assert(term.line[0][3].u == 'X');
+
+	/* Overwriting the cell before a styled/REFLOW wide char must clear
+	 * the trailing cell's ATTR_WDUMMY instead of leaving an orphan. */
+	feed("\033[2;1HA\033[1m\xe4\xb8\xad\033[0m\033[2;1H\xe6\x96\x87");
+	assert(term.line[1][0].u == 0x6587 && (term.line[1][0].mode & ATTR_WIDE));
+	assert(term.line[1][1].u == '\0' && (term.line[1][1].mode & ATTR_WDUMMY));
+	assert(term.line[1][2].u == ' ' && !(term.line[1][2].mode & ATTR_WDUMMY));
+	feed("\033c");
+}
+#endif
+
 int main(int argc, char **argv)
 {
 	setlocale(LC_CTYPE, ""); xloadcols(); win.cw = 10; win.ch = 20;
@@ -339,7 +376,12 @@ int main(int argc, char **argv)
 	cmdfd = open("/dev/null", O_WRONLY); assert(cmdfd >= 0);
 	FILE *printer = tmpfile(); assert(printer); iofd = fileno(printer);
 	if (argc > 1 && !strcmp(argv[1], "bench")) { tresize(160, 45); benchmark(); }
-	else differential();
+	else {
+		differential();
+		#ifndef PARSER_BASELINE
+		regressions();
+		#endif
+	}
 	fclose(printer); close(cmdfd);
 	return 0;
 }

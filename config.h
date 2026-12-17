@@ -4,12 +4,18 @@
  * appearance
  *
  * font: see http://freedesktop.org/software/fontconfig/fontconfig-user.html
+ *
+ * OpenType features are configured separately in each font/font2 entry:
+ *   :fontfeatures=cv01=1,cv02=1,cv61=1  enables these character variants
+ *   :fontfeatures=calt=0,liga=0        disables contextual/standard ligatures
+ * Use tag=0 to disable a feature, tag=1 to enable it. Omit fontfeatures to
+ * use the font/Fontconfig defaults. Text-run shaping needs LIGATURES_PATCH.
  */
-static char* font = "Maple Mono NF CN:size=11:antialias=true:autohint=true";
+static char* font = "Maple Mono NF:size=11:antialias=true:autohint=true:fontfeatures=cv01=1,cv02=1,cv61=1";
 #if FONT2_PATCH
-/* Spare fonts */
+/* Spare fonts; each entry has its own optional :fontfeatures= list. */
 static char* font2[] = {
-    "Maple Mono NF CN:size=10:autohint=true",
+    "LXGW WenKai:size=12:fontfeatures=halt=1",
     /*	"Hack Nerd Font Mono:pixelsize=11:antialias=true:autohint=true", */
 };
 #endif  // FONT2_PATCH
@@ -117,11 +123,13 @@ static unsigned int cursorthickness = 2;
 
 #if CURSOR_TRAIL_PATCH
 /* Kitty-style trail: 0 disables; otherwise minimum cursor dwell in ms. */
-static unsigned int cursortrail = 40;
+static unsigned int cursortrail = 1;
 /* Fastest/slowest corner decay in ms (positive, slow >= fast). */
-static double cursortraildecay[2] = {125, 250};
-/* Minimum horizontal OR vertical move in cells; 2 skips ordinary typing. */
+static double cursortraildecay[2] = {150, 300};
+/* Minimum horizontal OR vertical move in cells; 1 includes ordinary typing. */
 static int cursortrailthreshold = 3;
+/* Trail opacity (0.0 transparent, 1.0 opaque); live cursor is unchanged. */
+static double cursortrailopacity = 0.65;
 #endif
 
 #if HIDECURSOR_PATCH
@@ -426,19 +434,19 @@ static Shortcut shortcuts[] = {
     /* Ctrl+Shift + +/-/0 动态调整字体大小 (步长 1.0pt)
      * 注意: 主键盘的 + 实际是 Shift+=，- 按住 Shift 会变成 _ ,
      * 所以 plus/equal、minus/underscore 都要绑，否则按住 Shift 时识别不到 */
-    {MODKEY|ShiftMask, XKB_KEY_plus, zoom, {.f = +0.5}},
+    {MODKEY | ShiftMask, XKB_KEY_plus, zoom, {.f = +0.5}},
     // {TERMMOD, XKB_KEY_equal, zoom, {.f = +0.5}},
     // {TERMMOD, XKB_KEY_KP_Add, zoom, {.f = +0.5}},
     // {TERMMOD, XKB_KEY_minus, zoom, {.f = -0.5}},
-    {MODKEY|ShiftMask, XKB_KEY_underscore, zoom, {.f = -0.5}},
+    {MODKEY | ShiftMask, XKB_KEY_underscore, zoom, {.f = -0.5}},
     // {TERMMOD, XKB_KEY_KP_Subtract, zoom, {.f = -0.5}},
     {TERMMOD, XKB_KEY_0, zoomreset, {.f = 0}},
     {TERMMOD, XKB_KEY_C, clipcopy, {.i = 0}},
     // { ControlMask,          XKB_KEY_v,           externalpipein,  {.v =  pasteimgcmd} },
     {TERMMOD, XKB_KEY_V, clippaste, {.i = 0}},
 #if ALPHA_PATCH
-    // {TERMMOD, XKB_KEY_O, changealpha, {.f = +0.05}},
-    // {TERMMOD, XKB_KEY_P, changealpha, {.f = -0.05}},
+// {TERMMOD, XKB_KEY_O, changealpha, {.f = +0.05}},
+// {TERMMOD, XKB_KEY_P, changealpha, {.f = -0.05}},
   #if ALPHA_FOCUS_HIGHLIGHT_PATCH
   //{ TERMMOD,              XKB_KEY_,           changealphaunfocused, {.f = +0.05} },
   //{ TERMMOD,              XKB_KEY_,           changealphaunfocused, {.f = -0.05} },

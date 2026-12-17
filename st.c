@@ -3568,7 +3568,7 @@ tputglyph(Rune u, int width)
 		tdirtcols(term.c.y, term.c.x, term.c.x + 3);
 		gp->mode |= ATTR_WIDE;
 		if (term.c.x+1 < term.col) {
-			if (gp[1].mode == ATTR_WIDE && term.c.x+2 < term.col) {
+			if ((gp[1].mode & ATTR_WIDE) && term.c.x+2 < term.col) {
 				gp[2].u = ' ';
 				gp[2].mode &= ~ATTR_WDUMMY;
 			}
@@ -3652,7 +3652,7 @@ tputc(Rune u)
 	 */
 	if (term.esc & ESC_STR) {
 		if (u == '\a' || u == 030 || u == 032 || u == 033 ||
-		   ISCONTROLC1(u)) {
+		   (!IS_SET(MODE_UTF8) && ISCONTROLC1(u))) {
 			#if SIXEL_PATCH
 			term.esc &= ~(ESC_START|ESC_STR|ESC_DCS);
 			#else

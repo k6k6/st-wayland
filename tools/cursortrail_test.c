@@ -51,6 +51,7 @@ fresh(void)
 	win.mode = MODE_VISIBLE | MODE_FOCUSED;
 	win.cursor = 2;
 	cursortrail = 40;
+	cursortrailopacity = 1.0;
 	cursortrailthreshold = 2;
 	cursortraildecay[0] = 100;
 	cursortraildecay[1] = 400;
@@ -483,18 +484,28 @@ quadpixels(void)
 	#if ANYSIZE_PATCH
 	bw = win.hborderpx; bh = win.vborderpx;
 	#endif
-	/* A detached moving rectangle must not gain a bridge to the target. */
+	/* The ribbon must connect a detached moving rectangle to the target. */
 	fresh(); update(20, 5, 0, blank);
 	for (int i = 0; i < 4; i++) trail.corner[i].x -= 8 * win.cw;
 	trail.active = 1; trail.updated = stamp(100);
 	trail.color.color.alpha = 0x2000;
 	clearbuffer(); paint(100);
 	assert(pixel(bw + 12 * win.cw + win.cw / 2, bh + 5 * win.ch + win.ch / 2) == red.pixel);
+	assert(pixel(bw + 17 * win.cw, bh + 5 * win.ch + win.ch / 2) == red.pixel);
+	assert(trail.x2 == trail.target[2].x);
+	cursortrailopacity = 0.5;
+	clearbuffer(); paint(100);
+	uint32_t blended = pixel(bw + 17 * win.cw, bh + 5 * win.ch + win.ch / 2);
+	assert((blended >> 24) == 255);
+	assert(((blended >> 16) & 255) >= 135 && ((blended >> 16) & 255) <= 137);
+	assert(((blended >> 8) & 255) == 17);
+	assert((blended & 255) >= 25 && (blended & 255) <= 26);
+	assert(pixel(trail.target[0].x + 1, bh + 5 * win.ch + win.ch / 2) == 0xff112233);
+	cursortrailopacity = 0;
+	clearbuffer(); paint(100);
 	assert(pixel(bw + 17 * win.cw, bh + 5 * win.ch + win.ch / 2) == 0xff112233);
-	assert(trail.x2 < trail.target[0].x);
 
-	/* Even a two-pixel residual stays opaque; background/source alpha and
-	 * distance no longer attenuate it. The live cursor itself stays masked. */
+	/* Full opacity remains available, with the live cursor masked out. */
 	fresh(); update(10, 5, 0, blank);
 	for (int i = 0; i < 4; i++) trail.corner[i].x -= 2;
 	trail.active = 1; trail.updated = stamp(100);
@@ -520,8 +531,7 @@ quadpixels(void)
 	assert(pixel(bw + 10 * win.cw + win.cw / 2, trail.target[0].y - 2) == red.pixel);
 	assert(pixel(bw + 10 * win.cw + win.cw / 2, trail.target[0].y) == 0xff112233);
 
-	/* A folded quad is the union of kitty's two fan triangles, not an
-	 * even-odd polygon that punches a hole in their overlap. */
+	/* Reversed/folded corners form a continuous envelope without holes. */
 	fresh(); update(20, 5, 0, blank);
 	double x = bw + 4 * win.cw, y = bh + 3 * win.ch, size = 3 * win.cw;
 	trail.corner[0] = (TrailPoint){x, y};
@@ -531,7 +541,7 @@ quadpixels(void)
 	trail.active = 1; trail.updated = stamp(100);
 	clearbuffer(); paint(100);
 	assert(pixel(x + 2 * size / 3, y + 3 * size / 4) == red.pixel);
-	assert(pixel(x + size / 5, y + size / 10) == 0xff112233);
+	assert(pixel(x + size / 5, y + size / 10) == red.pixel);
 }
 
 static void

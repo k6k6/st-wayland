@@ -156,12 +156,6 @@ fcftloadfont(Font *f, FcPattern *pattern)
 		}
 		if (!p)
 			goto fail;
-		#if LIGATURES_PATCH
-		/* Preserve the terminal's shaping feature defaults. */
-		FcPatternAddString(p, FC_FONT_FEATURES, (const FcChar8 *)"cv01");
-		FcPatternAddString(p, FC_FONT_FEATURES, (const FcChar8 *)"cv02");
-		FcPatternAddString(p, FC_FONT_FEATURES, (const FcChar8 *)"cv61");
-		#endif
 		f->names[i] = (char *)FcNameUnparse(p);
 		FcPatternDestroy(p);
 		if (!f->names[i])

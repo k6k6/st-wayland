@@ -4,10 +4,16 @@
  * appearance
  *
  * font: see http://freedesktop.org/software/fontconfig/fontconfig-user.html
+ *
+ * OpenType features are configured separately in each font/font2 entry:
+ *   :fontfeatures=cv01=1,cv02=1,cv61=1  enables these character variants
+ *   :fontfeatures=calt=0,liga=0        disables contextual/standard ligatures
+ * Use tag=0 to disable a feature, tag=1 to enable it. Omit fontfeatures to
+ * use the font/Fontconfig defaults. Text-run shaping needs LIGATURES_PATCH.
  */
-static char *font = "Maple Mono NF CN:size=12.4:antialias=true:autohint=true";
+static char *font = "Maple Mono NF CN:size=12.4:antialias=true:autohint=true:fontfeatures=cv01=1,cv02=1,cv61=1";
 #if FONT2_PATCH
-/* Spare fonts */
+/* Spare fonts; each entry has its own optional :fontfeatures= list. */
 static char *font2[] = {
 /*	"Inconsolata for Powerline:pixelsize=12:antialias=true:autohint=true", */
 /*	"Hack Nerd Font Mono:pixelsize=11:antialias=true:autohint=true", */
@@ -117,11 +123,13 @@ static unsigned int cursorthickness = 2;
 
 #if CURSOR_TRAIL_PATCH
 /* Kitty-style trail: 0 disables; otherwise minimum cursor dwell in ms. */
-static unsigned int cursortrail = 40;
+static unsigned int cursortrail = 1;
 /* Fastest/slowest corner decay in ms (positive, slow >= fast). */
 static double cursortraildecay[2] = {100, 400};
-/* Minimum horizontal OR vertical move in cells; 2 skips ordinary typing. */
-static int cursortrailthreshold = 2;
+/* Minimum horizontal OR vertical move in cells; 1 includes ordinary typing. */
+static int cursortrailthreshold = 1;
+/* Trail opacity (0.0 transparent, 1.0 opaque); live cursor is unchanged. */
+static double cursortrailopacity = 0.65;
 #endif
 
 #if HIDECURSOR_PATCH

@@ -1,7 +1,7 @@
 /* See LICENSE for license details.
  * Software cursor trail following kitty's per-frame exponential corner chase
- * (kitty/cursor_trail.c), in normalized viewport coordinates. Only the four
- * moving corners are painted; the live cursor rectangle is masked out.
+ * (kitty/cursor_trail.c), in normalized viewport coordinates. The moving corners
+ * are connected to the live cursor, whose rectangle is masked out.
  * Included only by wl.c, not the retained X11 backend.
  */
 typedef struct { double x, y; } TrailPoint;
@@ -258,23 +258,59 @@ trailupdate(int cx, int cy, Glyph g, Color color, const struct timespec *nowp)
 	trail.color = color;
 }
 
-/* Match kitty's triangle fan, including folded corners on reversals.
- * Both triangles accumulate into one coverage mask before blending. */
-static pixman_triangle_t
-trailtriangle(int a, int b, int c)
+/* Convex envelope of the moving and destination rectangles keeps the ribbon
+ * attached even before the leading corners have caught up. Triangulate once
+ * into one coverage mask so translucent triangles have no darker seams. */
+static double
+trailcross(TrailPoint a, TrailPoint b, TrailPoint c)
 {
-	TrailPoint p = trail.corner[a], q = trail.corner[b], r = trail.corner[c];
-	return (pixman_triangle_t){
-		{pixman_double_to_fixed(p.x), pixman_double_to_fixed(p.y)},
-		{pixman_double_to_fixed(q.x), pixman_double_to_fixed(q.y)},
-		{pixman_double_to_fixed(r.x), pixman_double_to_fixed(r.y)}};
+	return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+static int
+trailmesh(TrailPoint *hull, pixman_triangle_t *triangles)
+{
+	TrailPoint points[8], p;
+	int i, j, n = 0, lower;
+
+	memcpy(points, trail.corner, sizeof trail.corner);
+	memcpy(points + 4, trail.target, sizeof trail.target);
+	for (i = 1; i < 8; i++) {
+		p = points[i];
+		for (j = i; j > 0 && (points[j-1].x > p.x ||
+		     (points[j-1].x == p.x && points[j-1].y > p.y)); j--)
+			points[j] = points[j-1];
+		points[j] = p;
+	}
+	for (i = 0; i < 8; i++) {
+		while (n >= 2 && trailcross(hull[n-2], hull[n-1], points[i]) <= 0)
+			n--;
+		hull[n++] = points[i];
+	}
+	lower = n + 1;
+	for (i = 6; i >= 0; i--) {
+		while (n >= lower && trailcross(hull[n-2], hull[n-1], points[i]) <= 0)
+			n--;
+		hull[n++] = points[i];
+	}
+	n--; /* repeated first vertex */
+	for (i = 1; i + 1 < n; i++) {
+		TrailPoint a = hull[0], b = hull[i], c = hull[i+1];
+		triangles[i-1] = (pixman_triangle_t){
+			{pixman_double_to_fixed(a.x), pixman_double_to_fixed(a.y)},
+			{pixman_double_to_fixed(b.x), pixman_double_to_fixed(b.y)},
+			{pixman_double_to_fixed(c.x), pixman_double_to_fixed(c.y)}};
+	}
+	return MAX(0, n - 2);
 }
 
 static void
 trailpaint(const struct timespec *nowp)
 {
 	double left, top, right, bottom;
-	int i, bw, bh;
+	int i, bw, bh, ntriangles;
+	TrailPoint hull[16];
+	pixman_triangle_t triangles[6];
 
 	if (trailgone() || (!trail.seen && !IS_SET(MODE_HIDE))) {
 		/* Not drawn at all any more, or visible yet skipped by this frame
@@ -303,11 +339,14 @@ trailpaint(const struct timespec *nowp)
 	#else
 	bw = bh = borderpx;
 	#endif
-	left = right = trail.corner[0].x;
-	top = bottom = trail.corner[0].y;
-	for (i = 1; i < 4; i++) {
-		left = MIN(left, trail.corner[i].x); right = MAX(right, trail.corner[i].x);
-		top = MIN(top, trail.corner[i].y); bottom = MAX(bottom, trail.corner[i].y);
+	ntriangles = trailmesh(hull, triangles);
+	if (!ntriangles)
+		return;
+	left = right = hull[0].x;
+	top = bottom = hull[0].y;
+	for (i = 1; i < ntriangles + 2; i++) {
+		left = MIN(left, hull[i].x); right = MAX(right, hull[i].x);
+		top = MIN(top, hull[i].y); bottom = MAX(bottom, hull[i].y);
 	}
 	trail.x1 = MAX(bw, (int)floor(left));
 	trail.y1 = MAX(bh, (int)floor(top));
@@ -316,9 +355,15 @@ trailpaint(const struct timespec *nowp)
 	if (trail.x1 >= trail.x2 || trail.y1 >= trail.y2)
 		return;
 	pixman_region32_t clip, cursor;
-	pixman_triangle_t triangles[] = {trailtriangle(1, 2, 3), trailtriangle(1, 3, 0)};
 	pixman_color_t color = {trail.color.color.red, trail.color.color.green,
 		trail.color.color.blue, 0xffff};
+	double opacity = isfinite(cursortrailopacity) ?
+		MAX(0.0, MIN(1.0, cursortrailopacity)) : 0.65;
+	/* pixman solid colors use premultiplied channels. */
+	color.alpha = (uint16_t)(0xffff * opacity);
+	color.red = (uint16_t)(color.red * opacity);
+	color.green = (uint16_t)(color.green * opacity);
+	color.blue = (uint16_t)(color.blue * opacity);
 	pixman_image_t *solid = pixman_image_create_solid_fill(&color);
 	if (!solid)
 		die("could not allocate cursor trail color\n");
@@ -333,7 +378,7 @@ trailpaint(const struct timespec *nowp)
 	    !pixman_image_set_clip_region32(xw.pix, &clip))
 		die("could not allocate cursor trail clip\n");
 	pixman_composite_triangles(PIXMAN_OP_OVER, solid, xw.pix, PIXMAN_a8,
-		0, 0, 0, 0, LEN(triangles), triangles);
+		0, 0, 0, 0, ntriangles, triangles);
 	pixman_image_set_clip_region32(xw.pix, NULL);
 	pixman_region32_fini(&cursor);
 	pixman_region32_fini(&clip);
