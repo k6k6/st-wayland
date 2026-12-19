@@ -790,6 +790,8 @@ execsh(char *cmd, char **args)
 	setenv("HOME", pw->pw_dir, 1);
 	setenv("TERM", termname, 1);
 	setenv("COLORTERM", "truecolor", 1);
+	setenv("TERM_PROGRAM", "st-wayland", 1);
+	setenv("TERM_PROGRAM_VERSION", VERSION, 1);
 
 	signal(SIGCHLD, SIG_DFL);
 	signal(SIGHUP, SIG_DFL);
@@ -2560,6 +2562,22 @@ csihandle(void)
 			#endif // KITTY_KEYBOARD_PATCH
 		} else {
 			tcursor(CURSOR_LOAD);
+		}
+		break;
+	case '>':
+		if (csiescseq.priv)
+			goto unknown;
+		if ((csiescseq.len == 2 && csiescseq.buf[1] == 'c') ||
+		    (csiescseq.len == 3 && csiescseq.buf[1] == '0' && csiescseq.buf[2] == 'c')) {
+			/* DA2 -- Secondary Device Attributes */
+			ttywrite("\033[>0;0;0c", 9, 0);
+		} else if ((csiescseq.len == 2 && csiescseq.buf[1] == 'q') ||
+		           (csiescseq.len == 3 && csiescseq.buf[1] == '0' && csiescseq.buf[2] == 'q')) {
+			/* XTVERSION -- Report terminal name and version */
+			n = snprintf(buffer, sizeof buffer, "\033P>|st-wayland(" VERSION ")\033\\");
+			ttywrite(buffer, n, 0);
+		} else {
+			goto unknown;
 		}
 		break;
 	case ' ':

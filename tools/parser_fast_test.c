@@ -363,6 +363,27 @@ static void regressions(void)
 	assert(term.line[1][0].u == 0x6587 && (term.line[1][0].mode & ATTR_WIDE));
 	assert(term.line[1][1].u == '\0' && (term.line[1][1].mode & ATTR_WDUMMY));
 	assert(term.line[1][2].u == ' ' && !(term.line[1][2].mode & ATTR_WDUMMY));
+
+	/* DA2 (CSI > c / CSI > 0 c) and XTVERSION (CSI > q / CSI > 0 q) */
+	{
+		int pfd[2], saved_cmdfd = cmdfd;
+		char out[256];
+		ssize_t nr;
+		const char *want =
+			"\033[>0;0;0c\033[>0;0;0c"
+			"\033P>|st-wayland(" VERSION ")\033\\"
+			"\033P>|st-wayland(" VERSION ")\033\\";
+		assert(pipe(pfd) == 0);
+		cmdfd = pfd[1];
+		feed("\033[>c\033[>0c\033[>q\033[>0q");
+		cmdfd = saved_cmdfd;
+		close(pfd[1]);
+		nr = read(pfd[0], out, sizeof out - 1);
+		close(pfd[0]);
+		assert(nr > 0);
+		out[nr] = '\0';
+		assert(strcmp(out, want) == 0);
+	}
 	feed("\033c");
 }
 #endif
