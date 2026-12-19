@@ -204,6 +204,13 @@
  */
 #define KITTY_KEYBOARD_PATCH 0
 
+/* Kitty multiple cursors protocol (CSI > SHAPE ; COORD_TYPE : COORDS ... SP q).
+ * Supports shapes 0 (clear), 1 (block), 2 (beam), 3 (underline), 29 (follow main),
+ * colors 30/40, and queries 100/101.
+ * https://sw.kovidgoyal.net/kitty/multiple-cursors-protocol/
+ */
+#define KITTY_MULTI_CURSOR_PATCH 1
+
 /* This patch allows you to add spare font besides the default. Some glyphs can be not present in
  * the default font. For this glyphs st uses font-config and try to find them in font cache first.
  * This patch append fonts defined in font2 variable to the beginning of the font cache.

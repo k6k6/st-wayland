@@ -75,7 +75,8 @@ $(PROTODIR):
 	mkdir -p $(PROTODIR)
 
 st.o: config.h st.h win.h kitty_graphics.h patch/vec.h patch/reflow.c patch/reflow.h \
-      patch/keyboardselect_reflow_st.c patch/keyboardselect_reflow_st.h
+      patch/keyboardselect_reflow_st.c patch/keyboardselect_reflow_st.h \
+      patch/multicursor.c patch/multicursor.h
 wl.o: arg.h config.h st.h win.h kitty_graphics.h patch/cursortrail.c patch/vec.h \
       patch/textrun.c patch/fcft.c \
       patch/boxdraw.c patch/boxdraw.h patch/powerline.c patch/boxextra.c \

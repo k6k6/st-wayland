@@ -497,6 +497,33 @@ int tisaltscr(void);
 #if KITTY_KEYBOARD_PATCH
 int tkittykbdflags(void);
 #endif // KITTY_KEYBOARD_PATCH
+#if KITTY_MULTI_CURSOR_PATCH
+enum mc_shape {
+	MC_NONE      = 0,
+	MC_BLOCK     = 1,
+	MC_BEAM      = 2,
+	MC_UNDERLINE = 3,
+	MC_FOLLOW    = 29,
+};
+enum mc_color_space {
+	MC_COLOR_UNSET   = 0,
+	MC_COLOR_SPECIAL = 1,
+	MC_COLOR_RGB     = 2,
+	MC_COLOR_INDEX   = 5,
+};
+typedef struct {
+	uint8_t space;
+	uint8_t r, g, b;
+	uint8_t idx;
+} MultiCursorColor;
+int tmc_has_cursors(void);
+uint32_t tmc_generation(void);
+void tmc_dirty_rows(void);
+int tmc_row_has_cursors(int y);
+uint8_t tmc_cell_shape(int x, int y);
+MultiCursorColor tmc_text_color(void);
+MultiCursorColor tmc_cursor_color(void);
+#endif // KITTY_MULTI_CURSOR_PATCH
 void tnew(int, int);
 void tresize(int, int);
 void tsetdirtattr(int);

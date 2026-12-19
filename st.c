@@ -37,18 +37,17 @@
 /* Arbitrary sizes */
 #define UTF_INVALID   0xFFFD
 #define UTF_SIZ       4
-#define ESC_BUF_SIZ   (128*UTF_SIZ)
+#define ESC_BUF_SIZ   2048
 #define ESC_ARG_SIZ   16
-#if UNDERCURL_PATCH
-#define CAR_PER_ARG   4
-#endif // UNDERCURL_PATCH
-#define STR_BUF_SIZ   ESC_BUF_SIZ
+#define CAR_PER_ARG   6
+#define STR_BUF_SIZ   (128*UTF_SIZ)
 #define STR_ARG_SIZ   ESC_ARG_SIZ
 #define STR_TERM_ST   "\033\\"
 #define STR_TERM_BEL  "\007"
 
 /* macros */
 #define IS_SET(flag)    ((term.mode & (flag)) != 0)
+#define WIN_IS_SET(flag) ((win.mode & (flag)) != 0)
 #define ISCONTROLC0(c)  (BETWEEN(c, 0, 0x1f) || (c) == 0x7f)
 #define ISCONTROLC1(c)  (BETWEEN(c, 0x80, 0x9f))
 #define ISCONTROL(c)    (ISCONTROLC0(c) || ISCONTROLC1(c))
@@ -130,9 +129,8 @@ typedef struct {
 	int arg[ESC_ARG_SIZ];
 	int narg;              /* nb of args */
 	char mode[2];
-	#if UNDERCURL_PATCH
 	int carg[ESC_ARG_SIZ][CAR_PER_ARG]; /* colon args */
-	#endif // UNDERCURL_PATCH
+	int ncarg[ESC_ARG_SIZ];             /* number of colon args */
 } CSIEscape;
 
 /* STR Escape sequence structs */
@@ -154,9 +152,7 @@ static void ttywriteraw(const char *, size_t);
 
 static void csidump(void);
 static void csihandle(void);
-#if UNDERCURL_PATCH
-static void readcolonargs(char **, int, int[][CAR_PER_ARG]);
-#endif // UNDERCURL_PATCH
+static void readcolonargs(char **, int, int[][CAR_PER_ARG], int *);
 static void csiparse(void);
 static void csireset(void);
 static void osc_color_response(int, int, int);
@@ -209,6 +205,7 @@ static void tcontrolcode(uchar );
 static void tdectest(char );
 static void tdefutf8(char);
 static int32_t tdefcolor(const int *, int *, int);
+static int32_t tdefcolor_colon(const int *, int);
 static void tdeftran(char);
 static void tstrsequence(uchar);
 static void selnormalize(void);
@@ -1272,6 +1269,9 @@ treset(void)
 	#if KITTY_KEYBOARD_PATCH
 	memset(kittykbd, 0, sizeof(kittykbd));
 	#endif // KITTY_KEYBOARD_PATCH
+	#if KITTY_MULTI_CURSOR_PATCH
+	tmc_reset();
+	#endif // KITTY_MULTI_CURSOR_PATCH
 
 	memset(term.tabs, 0, term.col * sizeof(*term.tabs));
 	for (i = tabspaces; i < term.col; i += tabspaces)
@@ -1522,36 +1522,37 @@ csiarg(char *p, char **end)
 	return value;
 }
 
-#if UNDERCURL_PATCH
-void
-readcolonargs(char **p, int cursor, int params[][CAR_PER_ARG])
+static void
+readcolonargs(char **p, int cursor, int params[][CAR_PER_ARG], int *nparams)
 {
-	int i = 0;
-	for (; i < CAR_PER_ARG; i++)
+	int i, count = 0;
+	char *np;
+	long int v;
+
+	for (i = 0; i < CAR_PER_ARG; i++)
 		params[cursor][i] = -1;
 
-	if (**p != ':')
-		return;
-
-	char *np = NULL;
-	i = 0;
-
-	while (**p == ':' && i < CAR_PER_ARG) {
-		while (**p == ':')
-			(*p)++;
-		params[cursor][i] = csiarg(*p, &np);
+	while (**p == ':') {
+		(*p)++;
+		np = NULL;
+		v = csiarg(*p, &np);
+		if (np == *p)
+			v = -1;
+		else if (v < 0 || v == LONG_MAX || v > INT_MAX)
+			v = -2;
+		if (count < CAR_PER_ARG)
+			params[cursor][count] = (int)v;
+		count++;
 		*p = np;
-		i++;
 	}
+	nparams[cursor] = count;
 }
-#endif // UNDERCURL_PATCH
 
 void
 csiparse(void)
 {
 	char *p = csiescseq.buf, *np;
 	long int v;
-	int sep = ';'; /* colon or semi-colon, but not both */
 
 	csiescseq.narg = 0;
 	if (*p == '?') {
@@ -1569,12 +1570,8 @@ csiparse(void)
 			v = -1;
 		csiescseq.arg[csiescseq.narg++] = v;
 		p = np;
-		#if UNDERCURL_PATCH
-		readcolonargs(&p, csiescseq.narg-1, csiescseq.carg);
-		#endif // UNDERCURL_PATCH
-		if (sep == ';' && *p == ':')
-			sep = ':'; /* allow override to colon once */
-		if (*p != sep || csiescseq.narg == ESC_ARG_SIZ)
+		readcolonargs(&p, csiescseq.narg-1, csiescseq.carg, csiescseq.ncarg);
+		if (*p != ';' || csiescseq.narg == ESC_ARG_SIZ)
 			break;
 		p++;
 	}
@@ -1815,6 +1812,44 @@ tdefcolor(const int *attr, int *npar, int l)
 	return idx;
 }
 
+static int32_t
+tdefcolor_colon(const int *carg, int ncarg)
+{
+	int r, g, b;
+
+	if (ncarg < 2)
+		return -1;
+
+	switch (carg[0]) {
+	case 5: /* indexed color */
+		if (BETWEEN(carg[1], 0, 255))
+			return carg[1];
+		return -1;
+	case 2: /* direct color in RGB space */
+		if (ncarg >= 5) {
+			/* ISO 8613-6: 2:cs:r:g:b[:tol:tol_cs] */
+			r = carg[2];
+			g = carg[3];
+			b = carg[4];
+		} else if (ncarg == 4) {
+			/* 4-subparameter shorthand: 2:r:g:b */
+			r = carg[1];
+			g = carg[2];
+			b = carg[3];
+		} else {
+			return -1;
+		}
+		if (r == -1) r = 0;
+		if (g == -1) g = 0;
+		if (b == -1) b = 0;
+		if (BETWEEN(r, 0, 255) && BETWEEN(g, 0, 255) && BETWEEN(b, 0, 255))
+			return TRUECOLOR(r, g, b);
+		return -1;
+	default:
+		return -1;
+	}
+}
+
 void
 tsetattr(const int *attr, int l)
 {
@@ -1849,18 +1884,25 @@ tsetattr(const int *attr, int l)
 			term.c.attr.mode |= ATTR_ITALIC;
 			break;
 		case 4:
-			#if UNDERCURL_PATCH
-			UL_SET_STYLE(term.c.attr.ul, csiescseq.carg[i][0]);
-
-			if (UL_STYLE(term.c.attr.ul) != 0)
-				term.c.attr.mode |= ATTR_UNDERLINE;
-			else
-				term.c.attr.mode &= ~ATTR_UNDERLINE;
-
-			term.c.attr.mode ^= ATTR_DIRTYUNDERLINE;
-			#else
-			term.c.attr.mode |= ATTR_UNDERLINE;
-			#endif // UNDERCURL_PATCH
+			{
+				int style = csiescseq.ncarg[i] > 0 ? csiescseq.carg[i][0] : -1;
+				#if UNDERCURL_PATCH
+				if (style == 0) {
+					UL_SET_STYLE(term.c.attr.ul, 0);
+					term.c.attr.mode &= ~ATTR_UNDERLINE;
+					term.c.attr.mode ^= ATTR_DIRTYUNDERLINE;
+				} else if (style == -1 || BETWEEN(style, 1, 5)) {
+					UL_SET_STYLE(term.c.attr.ul, style);
+					term.c.attr.mode |= ATTR_UNDERLINE;
+					term.c.attr.mode ^= ATTR_DIRTYUNDERLINE;
+				}
+				#else
+				if (style == 0)
+					term.c.attr.mode &= ~ATTR_UNDERLINE;
+				else if (style == -1 || BETWEEN(style, 1, 5))
+					term.c.attr.mode |= ATTR_UNDERLINE;
+				#endif // UNDERCURL_PATCH
+			}
 			break;
 		case 5: /* slow blink */
 			/* FALLTHROUGH */
@@ -1898,7 +1940,10 @@ tsetattr(const int *attr, int l)
 			term.c.attr.mode &= ~ATTR_STRUCK;
 			break;
 		case 38:
-			if ((idx = tdefcolor(attr, &i, l)) >= 0)
+			idx = csiescseq.ncarg[i] > 0
+				? tdefcolor_colon(csiescseq.carg[i], csiescseq.ncarg[i])
+				: tdefcolor(attr, &i, l);
+			if (idx >= 0)
 				#if MONOCHROME_PATCH
 				term.c.attr.fg = defaultfg;
 				#else
@@ -1909,7 +1954,10 @@ tsetattr(const int *attr, int l)
 			term.c.attr.fg = defaultfg;
 			break;
 		case 48:
-			if ((idx = tdefcolor(attr, &i, l)) >= 0)
+			idx = csiescseq.ncarg[i] > 0
+				? tdefcolor_colon(csiescseq.carg[i], csiescseq.ncarg[i])
+				: tdefcolor(attr, &i, l);
+			if (idx >= 0)
 				#if MONOCHROME_PATCH
 				term.c.attr.bg = 0;
 				#else
@@ -1921,17 +1969,16 @@ tsetattr(const int *attr, int l)
 			break;
 		#if UNDERCURL_PATCH
 		case 58:
-			/* 58:5:idx (index) or 58:2:r:g:b (rgb); missing args are -1 */
-			if (csiescseq.carg[i][2] < 0 && csiescseq.carg[i][1] >= 0)
-				UL_SET_COLOR(term.c.attr.ul, UC_INDEX, csiescseq.carg[i][1] & 0xff);
-			else if (csiescseq.carg[i][1] >= 0)
-				UL_SET_COLOR(term.c.attr.ul, UC_RGB,
-					(csiescseq.carg[i][1] & 0xff) << 16 |
-					(csiescseq.carg[i][2] & 0xff) << 8 |
-					(csiescseq.carg[i][3] & 0xff));
-			else
-				UL_SET_COLOR(term.c.attr.ul, UC_NONE, 0);
-			term.c.attr.mode ^= ATTR_DIRTYUNDERLINE;
+			idx = csiescseq.ncarg[i] > 0
+				? tdefcolor_colon(csiescseq.carg[i], csiescseq.ncarg[i])
+				: tdefcolor(attr, &i, l);
+			if (idx >= 0) {
+				if (IS_TRUECOL(idx))
+					UL_SET_COLOR(term.c.attr.ul, UC_RGB, idx & 0xffffff);
+				else
+					UL_SET_COLOR(term.c.attr.ul, UC_INDEX, idx & 0xff);
+				term.c.attr.mode ^= ATTR_DIRTYUNDERLINE;
+			}
 			break;
 		case 59:
 			UL_SET_COLOR(term.c.attr.ul, UC_NONE, 0);
@@ -1942,7 +1989,8 @@ tsetattr(const int *attr, int l)
 			/* This starts a sequence to change the color of
 			 * "underline" pixels. We don't support that and
 			 * instead eat up a following "5;n" or "2;r;g;b". */
-			tdefcolor(attr, &i, l);
+			if (csiescseq.ncarg[i] == 0)
+				tdefcolor(attr, &i, l);
 			break;
 		#endif // UNDERCURL_PATCH
 		default:
@@ -2070,6 +2118,10 @@ tsetmode(int priv, int set, const int *args, int narg)
 			case 1047: /* swap screen buffer */
 				if (!allowaltscreen)
 					break;
+				#if KITTY_MULTI_CURSOR_PATCH
+				if ((set ? 1 : 0) != (IS_SET(MODE_ALTSCREEN) ? 1 : 0))
+					tmc_clear();
+				#endif // KITTY_MULTI_CURSOR_PATCH
 				#if REFLOW_PATCH
 				if (set)
 					tloadaltscreen(*args != 47, *args == 1049);
@@ -2170,6 +2222,10 @@ csihandle(void)
 	if (tkittykbdctl())
 		return;
 	#endif // KITTY_KEYBOARD_PATCH
+	#if KITTY_MULTI_CURSOR_PATCH
+	if (tmc_handle())
+		return;
+	#endif // KITTY_MULTI_CURSOR_PATCH
 
 	switch (csiescseq.mode[0]) {
 	default:
@@ -2289,6 +2345,9 @@ csihandle(void)
 			#endif // REFLOW_PATCH
 			break;
 		case 2: /* screen */
+			#if KITTY_MULTI_CURSOR_PATCH
+			tmc_clear();
+			#endif // KITTY_MULTI_CURSOR_PATCH
 			#if REFLOW_PATCH
 			if (IS_SET(MODE_ALTSCREEN)) {
 				tclearregion(0, 0, term.col-1, term.row-1, 1);
@@ -2342,6 +2401,9 @@ csihandle(void)
 			#endif // REFLOW_PTCH
 			break;
 		case 3: /* scrollback */
+			#if KITTY_MULTI_CURSOR_PATCH
+			tmc_clear();
+			#endif // KITTY_MULTI_CURSOR_PATCH
 			#if REFLOW_PATCH
 			if (IS_SET(MODE_ALTSCREEN))
 				break;
@@ -2372,6 +2434,11 @@ csihandle(void)
 			#endif // KITTY_GRAPHICS_PATCH
 			break;
 			#endif // REFLOW_PATCH
+		#if KITTY_MULTI_CURSOR_PATCH
+		case 22: /* kitty multi-cursor spec: clear extra cursors */
+			tmc_clear();
+			break;
+		#endif // KITTY_MULTI_CURSOR_PATCH
 		default:
 			goto unknown;
 		}
@@ -2475,21 +2542,48 @@ csihandle(void)
 			goto unknown;
 		}
 		break;
-	#if SYNC_PATCH
-	case '$': /* DECRQM -- DEC Request Mode (private) */
-		if (csiescseq.mode[1] == 'p' && csiescseq.priv) {
-			switch (csiescseq.arg[0]) {
-			case 2026:
-				/* https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036 */
-				ttywrite(su ? "\033[?2026;1$y" : "\033[?2026;2$y", 11, 0);
-				break;
-			default:
-				goto unknown;
+	case '$': /* DECRQM -- Request Mode (ANSI / DEC private) */
+		if (csiescseq.mode[1] == 'p' && csiescseq.narg <= 1) {
+			int pm = 0;
+			int mode = csiescseq.arg[0];
+			if (csiescseq.priv) {
+				switch (mode) {
+				case 1:    pm = WIN_IS_SET(MODE_APPCURSOR) ? 1 : 2; break;
+				case 5:    pm = WIN_IS_SET(MODE_REVERSE) ? 1 : 2; break;
+				case 6:    pm = (term.c.state & CURSOR_ORIGIN) ? 1 : 2; break;
+				case 7:    pm = IS_SET(MODE_WRAP) ? 1 : 2; break;
+				case 9:    pm = WIN_IS_SET(MODE_MOUSEX10) ? 1 : 2; break;
+				case 25:   pm = WIN_IS_SET(MODE_HIDE) ? 2 : 1; break;
+				case 47:
+				case 1047:
+				case 1049: pm = allowaltscreen ? (IS_SET(MODE_ALTSCREEN) ? 1 : 2) : 4; break;
+				case 1000: pm = WIN_IS_SET(MODE_MOUSEBTN) ? 1 : 2; break;
+				case 1002: pm = WIN_IS_SET(MODE_MOUSEMOTION) ? 1 : 2; break;
+				case 1003: pm = WIN_IS_SET(MODE_MOUSEMANY) ? 1 : 2; break;
+				case 1004: pm = WIN_IS_SET(MODE_FOCUS) ? 1 : 2; break;
+				case 1006: pm = WIN_IS_SET(MODE_MOUSESGR) ? 1 : 2; break;
+				case 1034: pm = WIN_IS_SET(MODE_8BIT) ? 1 : 2; break;
+				case 2004: pm = WIN_IS_SET(MODE_BRCKTPASTE) ? 1 : 2; break;
+				#if SYNC_PATCH
+				case 2026: pm = su ? 1 : 2; break;
+				#endif // SYNC_PATCH
+				default:   pm = 0; break;
+				}
+				len = snprintf(buffer, sizeof(buffer), "\033[?%d;%d$y", mode, pm);
+			} else {
+				switch (mode) {
+				case 2:  pm = WIN_IS_SET(MODE_KBDLOCK) ? 1 : 2; break;
+				case 4:  pm = IS_SET(MODE_INSERT) ? 1 : 2; break;
+				case 12: pm = IS_SET(MODE_ECHO) ? 2 : 1; break;
+				case 20: pm = IS_SET(MODE_CRLF) ? 1 : 2; break;
+				default: pm = 0; break;
+				}
+				len = snprintf(buffer, sizeof(buffer), "\033[%d;%d$y", mode, pm);
 			}
+			ttywrite(buffer, len, 0);
 			break;
 		}
 		goto unknown;
-	#endif // SYNC_PATCH
 	case 'r': /* DECSTBM -- Set Scrolling Region */
 		if (csiescseq.priv) {
 			goto unknown;
@@ -3701,6 +3795,9 @@ tresize(int col, int row)
 		tswapscreen();
 	}
 	#endif // KITTY_GRAPHICS_PATCH
+	#if KITTY_MULTI_CURSOR_PATCH
+	tmc_resize(col, row);
+	#endif // KITTY_MULTI_CURSOR_PATCH
 }
 #endif // REFLOW_PATCH
 
@@ -3812,6 +3909,9 @@ draw(void)
 	xdrawcursor(cx, term.c.y, term.line[term.c.y][cx],
 			term.ocx, term.ocy, term.line[term.ocy][term.ocx]);
 	#endif // LIGATURES_PATCH
+	#if KITTY_MULTI_CURSOR_PATCH
+	xdrawmulticursors(cx, term.c.y);
+	#endif // KITTY_MULTI_CURSOR_PATCH
 	term.ocx = cx;
 	term.ocy = term.c.y;
 	xfinishdraw();

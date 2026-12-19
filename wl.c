@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <malloc.h>
 #include <sys/select.h>
@@ -279,8 +280,11 @@ static int pendingw, pendingh; /* logical size from the last xdg_toplevel config
 #if ALPHA_PATCH
 static int pendingfullscreen, isfullscreen;
 #endif // ALPHA_PATCH
+static int pendingsuspended, issuspended;
+static int opaqueregion_set = -1, opaquew, opaqueh;
 static uint32_t seatversion;
 static uint32_t compositorversion;
+static uint32_t datadevmgrversion;
 static int outputscale = 1;   /* integer scale when fractional scaling is unavailable */
 static uint32_t fracscale120;  /* fractional scale in 1/120 units, 0 = none */
 
@@ -337,10 +341,13 @@ typedef struct {
 #define NSENDJOBS 8
 static SendJob sendjobs[NSENDJOBS];
 
-/* per offer data: the mime type we will request */
+/* per offer data: the mime types we will request */
 typedef struct {
 	char *mime;
 	int rank;
+	char *dndmime;
+	int dndrank;
+	uint32_t actions;
 } OfferData;
 
 static const char *textmimes[] = {
@@ -350,6 +357,31 @@ static const char *textmimes[] = {
 	"TEXT",
 	"STRING",
 };
+
+static const char *dndmimes[] = {
+	"text/uri-list",
+	"text/plain;charset=utf-8",
+	"UTF8_STRING",
+	"text/plain",
+};
+
+/* active drag-and-drop state */
+static struct {
+	struct wl_data_offer *offer;
+	int accepted;
+	int isuri;
+	uint32_t serial;
+} dnd;
+
+#define DND_MAX_BYTES (1024 * 1024)
+static struct {
+	int fd;
+	struct wl_data_offer *offer;
+	int isuri;
+	char *buf;
+	size_t len, cap;
+	int truncated;
+} dndrx = { .fd = -1 };
 
 #include "patch/x_include.c"
 
@@ -829,6 +861,55 @@ startframe(void)
 	return 1;
 }
 
+#if ALPHA_PATCH && !ALPHA_GRADIENT_PATCH
+static float effectivealpha(void);
+#endif
+
+static int
+surfaceisopaque(void)
+{
+#if ALPHA_PATCH
+	if (isfullscreen)
+		return 1;
+#if ALPHA_GRADIENT_PATCH
+	return 0;
+#else
+	return effectivealpha() >= 1.0f;
+#endif // ALPHA_GRADIENT_PATCH
+#else
+	return 1;
+#endif // ALPHA_PATCH
+}
+
+static void
+updateopaqueregion(void)
+{
+	int opaque;
+	struct wl_region *region;
+
+	if (!xw.win || !xw.compositor || xw.lw <= 0 || xw.lh <= 0)
+		return;
+	opaque = surfaceisopaque();
+	if (opaque) {
+		if (opaqueregion_set == 1 && opaquew == xw.lw && opaqueh == xw.lh)
+			return;
+		region = wl_compositor_create_region(xw.compositor);
+		wl_region_add(region, 0, 0, xw.lw, xw.lh);
+		wl_surface_set_opaque_region(xw.win, region);
+		wl_region_destroy(region);
+		opaqueregion_set = 1;
+		opaquew = xw.lw;
+		opaqueh = xw.lh;
+	} else {
+		if (opaqueregion_set == 0)
+			return;
+		wl_surface_set_opaque_region(xw.win, NULL);
+		opaqueregion_set = 0;
+		opaquew = 0;
+		opaqueh = 0;
+	}
+}
+
 /* commit the buffer drawn this frame */
 void
 present(void)
@@ -860,18 +941,26 @@ present(void)
 	} else if (compositorversion >= 3) {
 		wl_surface_set_buffer_scale(xw.win, outputscale);
 	}
-	clock_gettime(CLOCK_MONOTONIC, &now);
-	if (!framecb) {
-		framecb = wl_surface_frame(xw.win);
-		wl_callback_add_listener(framecb, &framelistener, NULL);
-		frameinterval = FRAME_TIMEOUT;
-	} else if (!frameurgent && TIMEDIFF(now, framereq) >= frameinterval) {
-		frameinterval = MIN(2 * frameinterval, FRAME_TIMEOUT_MAX);
+	if (!issuspended) {
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (!framecb) {
+			framecb = wl_surface_frame(xw.win);
+			wl_callback_add_listener(framecb, &framelistener, NULL);
+			frameinterval = FRAME_TIMEOUT;
+		} else if (!frameurgent && TIMEDIFF(now, framereq) >= frameinterval) {
+			frameinterval = MIN(2 * frameinterval, FRAME_TIMEOUT_MAX);
+		}
+		frameurgent = 0;
+		framereq = now;
+		b->used = framereq;
+	} else {
+		frameurgent = 0;
+		clock_gettime(CLOCK_MONOTONIC, &b->used);
 	}
-	frameurgent = 0;
-	framereq = now;
-	b->used = framereq;
+	updateopaqueregion();
 	wl_surface_commit(xw.win);
+	if (issuspended)
+		win.mode &= ~MODE_VISIBLE;
 	wl_display_flush(xw.dpy);
 }
 
@@ -1206,7 +1295,17 @@ offerdata_addmime(OfferData *od, const char *mime)
 				od->mime = xstrdup(mime);
 				od->rank = i;
 			}
-			return;
+			break;
+		}
+	}
+	for (i = 0; i < LEN(dndmimes); i++) {
+		if (strcmp(mime, dndmimes[i]) == 0) {
+			if (!od->dndmime || i < od->dndrank) {
+				free(od->dndmime);
+				od->dndmime = xstrdup(mime);
+				od->dndrank = i;
+			}
+			break;
 		}
 	}
 }
@@ -1217,7 +1316,300 @@ offerdata_free(OfferData *od)
 	if (!od)
 		return;
 	free(od->mime);
+	free(od->dndmime);
 	free(od);
+}
+
+static OfferData *
+offerdata_new(void)
+{
+	OfferData *od = xmalloc(sizeof(OfferData));
+	od->mime = NULL;
+	od->rank = INT_MAX;
+	od->dndmime = NULL;
+	od->dndrank = INT_MAX;
+	od->actions = 0;
+	return od;
+}
+
+static void
+dndoffer_destroy(struct wl_data_offer **offerp)
+{
+	if (!*offerp)
+		return;
+	offerdata_free(wl_data_offer_get_user_data(*offerp));
+	wl_data_offer_destroy(*offerp);
+	*offerp = NULL;
+}
+
+static void
+dndcancel(void)
+{
+	if (dndrx.fd >= 0) {
+		close(dndrx.fd);
+		dndrx.fd = -1;
+	}
+	dndoffer_destroy(&dndrx.offer);
+	free(dndrx.buf);
+	dndrx.buf = NULL;
+	dndrx.len = 0;
+	dndrx.cap = 0;
+	dndrx.isuri = 0;
+	dndrx.truncated = 0;
+}
+
+static int
+dndhex(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+static void
+dndbuf_push(char **out, size_t *len, size_t *cap, char c)
+{
+	if (*len + 1 >= *cap) {
+		size_t ncap = *cap ? *cap * 2 : 256;
+		*out = xrealloc(*out, ncap);
+		*cap = ncap;
+	}
+	(*out)[(*len)++] = c;
+}
+
+static void
+dndbuf_append(char **out, size_t *len, size_t *cap, const char *s, size_t n)
+{
+	if (*len + n + 1 > *cap) {
+		size_t ncap = *cap ? *cap : 256;
+		while (ncap < *len + n + 1)
+			ncap *= 2;
+		*out = xrealloc(*out, ncap);
+		*cap = ncap;
+	}
+	if (n) {
+		memcpy(*out + *len, s, n);
+		*len += n;
+	}
+}
+
+static int
+dnd_is_safe_unquoted(const char *s, size_t len)
+{
+	size_t i;
+	if (!len)
+		return 0;
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)s[i];
+		if (!((c >= 'A' && c <= 'Z') ||
+		      (c >= 'a' && c <= 'z') ||
+		      (c >= '0' && c <= '9') ||
+		      strchr("._/@+:,=-", c) != NULL))
+			return 0;
+	}
+	return 1;
+}
+
+static void
+dnd_emit_quoted(char **out, size_t *len, size_t *cap, const char *s, size_t n)
+{
+	size_t i;
+	if (dnd_is_safe_unquoted(s, n)) {
+		dndbuf_append(out, len, cap, s, n);
+		return;
+	}
+	dndbuf_push(out, len, cap, '\'');
+	for (i = 0; i < n; i++) {
+		if (s[i] == '\'')
+			dndbuf_append(out, len, cap, "'\\''", 4);
+		else
+			dndbuf_push(out, len, cap, s[i]);
+	}
+	dndbuf_push(out, len, cap, '\'');
+}
+
+static char *
+dnd_format_uri_list(const char *data, size_t dlen, size_t *outlen)
+{
+	char *out = NULL, *item = NULL;
+	size_t len = 0, cap = 0, icap = 0;
+	size_t pos = 0;
+	int first = 1;
+	char thishost[_POSIX_HOST_NAME_MAX];
+
+	if (gethostname(thishost, sizeof(thishost)) < 0)
+		thishost[0] = '\0';
+	thishost[sizeof(thishost) - 1] = '\0';
+
+	while (pos < dlen) {
+		size_t start, end, ilen = 0;
+		const char *line;
+		size_t llen;
+
+		while (pos < dlen && (data[pos] == '\r' || data[pos] == '\n'))
+			pos++;
+		if (pos >= dlen)
+			break;
+		start = pos;
+		while (pos < dlen && data[pos] != '\r' && data[pos] != '\n')
+			pos++;
+		end = pos;
+		line = data + start;
+		llen = end - start;
+		if (!llen || line[0] == '#')
+			continue;
+
+		if (llen >= 7 && strncmp(line, "file://", 7) == 0) {
+			const char *host = line + 7;
+			const char *slash = memchr(host, '/', llen - 7);
+			if (slash) {
+				size_t hostlen = (size_t)(slash - host);
+				int local = (hostlen == 0) ||
+					(hostlen == 9 && strncasecmp(host, "localhost", 9) == 0) ||
+					(thishost[0] != '\0' && hostlen == strlen(thishost) &&
+					 strncasecmp(host, thishost, hostlen) == 0);
+				if (local) {
+					size_t p = (size_t)(slash - line);
+					while (p < llen) {
+						int h1, h2;
+						if (line[p] == '%' && p + 2 < llen &&
+						    (h1 = dndhex(line[p + 1])) >= 0 &&
+						    (h2 = dndhex(line[p + 2])) >= 0) {
+							char ch = (char)((h1 << 4) | h2);
+							if (ch != '\0')
+								dndbuf_push(&item, &ilen, &icap, ch);
+							p += 3;
+						} else {
+							if (line[p] != '\0')
+								dndbuf_push(&item, &ilen, &icap, line[p]);
+							p++;
+						}
+					}
+				} else {
+					dndbuf_append(&item, &ilen, &icap, line, llen);
+				}
+			} else {
+				dndbuf_append(&item, &ilen, &icap, line, llen);
+			}
+		} else {
+			dndbuf_append(&item, &ilen, &icap, line, llen);
+		}
+
+		if (ilen > 0) {
+			if (!first)
+				dndbuf_push(&out, &len, &cap, ' ');
+			dnd_emit_quoted(&out, &len, &cap, item, ilen);
+			first = 0;
+		}
+	}
+
+	free(item);
+	if (out)
+		out[len] = '\0';
+	*outlen = len;
+	return out;
+}
+
+static void
+dnd_commit_payload(char *out, size_t outlen)
+{
+	if (!out || !outlen)
+		return;
+#if KEYBOARDSELECT_PATCH && REFLOW_PATCH
+	if (IS_SET(MODE_KBDSELECT) && kbds_issearchmode()) {
+		kbds_pasteintosearch(out, outlen, 0);
+		return;
+	}
+#endif // KEYBOARDSELECT_PATCH
+	if (IS_SET(MODE_BRCKTPASTE))
+		ttywrite("\033[200~", 6, 0);
+	ttywrite(out, outlen, 1);
+	if (IS_SET(MODE_BRCKTPASTE))
+		ttywrite("\033[201~", 6, 0);
+}
+
+static void
+dndfinish(void)
+{
+	struct wl_data_offer *offer = dndrx.offer;
+	char *buf = dndrx.buf;
+	size_t len = dndrx.len;
+	int isuri = dndrx.isuri;
+	int truncated = dndrx.truncated;
+
+	close(dndrx.fd);
+	dndrx.fd = -1;
+	dndrx.offer = NULL;
+	dndrx.buf = NULL;
+	dndrx.len = 0;
+	dndrx.cap = 0;
+	dndrx.isuri = 0;
+	dndrx.truncated = 0;
+
+	if (offer) {
+		if (datadevmgrversion >= 3)
+			wl_data_offer_finish(offer);
+		dndoffer_destroy(&offer);
+	}
+
+	if (!truncated && buf && len > 0) {
+		if (isuri) {
+			size_t outlen = 0;
+			char *out = dnd_format_uri_list(buf, len, &outlen);
+			dnd_commit_payload(out, outlen);
+			free(out);
+		} else {
+			char *repl = buf;
+			char *last = buf + len;
+			while ((repl = memchr(repl, '\n', last - repl)))
+				*repl++ = '\r';
+			dnd_commit_payload(buf, len);
+		}
+	}
+	free(buf);
+}
+
+static void
+dndread(void)
+{
+	char tmp[BUFSIZ];
+	ssize_t n;
+
+	if (dndrx.fd < 0)
+		return;
+	n = read(dndrx.fd, tmp, sizeof(tmp));
+	if (n < 0) {
+		if (errno == EAGAIN || errno == EINTR)
+			return;
+		dndcancel();
+		return;
+	}
+	if (n == 0) {
+		dndfinish();
+		return;
+	}
+	if (dndrx.truncated)
+		return;
+	if ((size_t)n > DND_MAX_BYTES - dndrx.len) {
+		dndrx.truncated = 1;
+		return;
+	}
+	if (dndrx.len + (size_t)n + 1 > dndrx.cap) {
+		size_t ncap = dndrx.cap ? dndrx.cap : 4096;
+		while (ncap < dndrx.len + (size_t)n + 1)
+			ncap *= 2;
+		if (ncap > DND_MAX_BYTES + 1)
+			ncap = DND_MAX_BYTES + 1;
+		dndrx.buf = xrealloc(dndrx.buf, ncap);
+		dndrx.cap = ncap;
+	}
+	memcpy(dndrx.buf + dndrx.len, tmp, (size_t)n);
+	dndrx.len += (size_t)n;
+	dndrx.buf[dndrx.len] = '\0';
 }
 
 static void
@@ -1229,6 +1621,9 @@ dataoffer_offer(void *data, struct wl_data_offer *offer, const char *mime)
 static void
 dataoffer_source_actions(void *data, struct wl_data_offer *offer, uint32_t actions)
 {
+	OfferData *od = data;
+	if (od)
+		od->actions = actions;
 }
 
 static void
@@ -1245,10 +1640,7 @@ static const struct wl_data_offer_listener dataofferlistener = {
 static void
 datadevice_data_offer(void *data, struct wl_data_device *dev, struct wl_data_offer *offer)
 {
-	OfferData *od = xmalloc(sizeof(OfferData));
-	od->mime = NULL;
-	od->rank = INT_MAX;
-	wl_data_offer_add_listener(offer, &dataofferlistener, od);
+	wl_data_offer_add_listener(offer, &dataofferlistener, offerdata_new());
 }
 
 static void
@@ -1256,14 +1648,39 @@ datadevice_enter(void *data, struct wl_data_device *dev, uint32_t serial,
 		struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y,
 		struct wl_data_offer *offer)
 {
-	/* drag and drop is not supported: refuse everything */
-	if (offer)
+	OfferData *od;
+
+	dndoffer_destroy(&dnd.offer);
+	dnd.accepted = 0;
+	dnd.isuri = 0;
+	dnd.serial = 0;
+	if (!offer)
+		return;
+	od = wl_data_offer_get_user_data(offer);
+	if (od && od->dndmime) {
+		if (datadevmgrversion >= 3)
+			wl_data_offer_set_actions(offer,
+				WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+				WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+		wl_data_offer_accept(offer, serial, od->dndmime);
+		dnd.offer = offer;
+		dnd.accepted = 1;
+		dnd.isuri = (strcmp(od->dndmime, "text/uri-list") == 0);
+		dnd.serial = serial;
+	} else {
 		wl_data_offer_accept(offer, serial, NULL);
+		dnd.offer = offer;
+		dnd.accepted = 0;
+	}
 }
 
 static void
 datadevice_leave(void *data, struct wl_data_device *dev)
 {
+	dndoffer_destroy(&dnd.offer);
+	dnd.accepted = 0;
+	dnd.isuri = 0;
+	dnd.serial = 0;
 }
 
 static void
@@ -1275,6 +1692,39 @@ datadevice_motion(void *data, struct wl_data_device *dev, uint32_t time,
 static void
 datadevice_drop(void *data, struct wl_data_device *dev)
 {
+	struct wl_data_offer *offer = dnd.offer;
+	int accepted = dnd.accepted;
+	int isuri = dnd.isuri;
+	OfferData *od;
+	int fds[2];
+
+	dnd.offer = NULL;
+	dnd.accepted = 0;
+	dnd.isuri = 0;
+	dnd.serial = 0;
+
+	if (!offer || !accepted) {
+		dndoffer_destroy(&offer);
+		return;
+	}
+	od = wl_data_offer_get_user_data(offer);
+	if (!od || !od->dndmime) {
+		dndoffer_destroy(&offer);
+		return;
+	}
+	dndcancel();
+	if (pipe2(fds, O_CLOEXEC) < 0) {
+		dndoffer_destroy(&offer);
+		return;
+	}
+	wl_data_offer_receive(offer, od->dndmime, fds[1]);
+	close(fds[1]);
+	if (xw.dpy)
+		wl_display_flush(xw.dpy);
+	fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+	dndrx.fd = fds[0];
+	dndrx.offer = offer;
+	dndrx.isuri = isuri;
 }
 
 static void
@@ -1310,10 +1760,7 @@ static void
 primdevice_data_offer(void *data, struct zwp_primary_selection_device_v1 *dev,
 		struct zwp_primary_selection_offer_v1 *offer)
 {
-	OfferData *od = xmalloc(sizeof(OfferData));
-	od->mime = NULL;
-	od->rank = INT_MAX;
-	zwp_primary_selection_offer_v1_add_listener(offer, &primofferlistener, od);
+	zwp_primary_selection_offer_v1_add_listener(offer, &primofferlistener, offerdata_new());
 }
 
 static void
@@ -2485,6 +2932,8 @@ static const struct xdg_wm_base_listener wmbaselistener = { wmbase_ping };
 static void
 xdgsurface_configure(void *data, struct xdg_surface *surface, uint32_t serial)
 {
+	int wasconfigured, wassuspended;
+
 	xdg_surface_ack_configure(surface, serial);
 
 	#if ALPHA_PATCH
@@ -2501,15 +2950,45 @@ xdgsurface_configure(void *data, struct xdg_surface *surface, uint32_t serial)
 		xw.lw = pendingw;
 		xw.lh = pendingh;
 	}
-	if (!xw.configured) {
+
+	wasconfigured = xw.configured;
+	wassuspended = issuspended;
+	issuspended = pendingsuspended;
+
+	if (!wasconfigured) {
+		/* Must commit initial buffer to map the window even if born suspended. */
 		xw.configured = 1;
 		win.mode |= MODE_VISIBLE;
+		updatesize();
+		forcedraw = 1;
+		frameresume();
+		frameurgent = 1;
+		wlevents++;
+	} else if (issuspended) {
+		win.mode &= ~MODE_VISIBLE;
+		updatesize();
+		if (framecb) {
+			wl_callback_destroy(framecb);
+			framecb = NULL;
+		}
+		frameinterval = FRAME_TIMEOUT;
+		presentpending = 0;
+		forcedraw = 0;
+		#if CURSOR_TRAIL_PATCH
+		trailreset();
+		#endif
+		if (xw.win)
+			wl_surface_commit(xw.win);
+	} else {
+		win.mode |= MODE_VISIBLE;
+		if (wassuspended)
+			tfulldirt();
+		updatesize();
+		forcedraw = 1; /* a configure is always answered with a commit */
+		frameresume();
+		frameurgent = 1;
+		wlevents++;
 	}
-	updatesize();
-	forcedraw = 1; /* a configure is always answered with a commit */
-	frameresume();
-	frameurgent = 1;
-	wlevents++;
 }
 
 static const struct xdg_surface_listener xdgsurfacelistener = { xdgsurface_configure };
@@ -2519,16 +2998,22 @@ static void
 toplevel_configure(void *data, struct xdg_toplevel *toplevel, int32_t w, int32_t h,
 		struct wl_array *states)
 {
-	pendingw = w;
-	pendingh = h;
-	#if ALPHA_PATCH
 	uint32_t *state;
 
+	pendingw = w;
+	pendingh = h;
+	pendingsuspended = 0;
+	#if ALPHA_PATCH
 	pendingfullscreen = 0;
-	wl_array_for_each(state, states)
+	#endif // ALPHA_PATCH
+	wl_array_for_each(state, states) {
+		if (*state == XDG_TOPLEVEL_STATE_SUSPENDED)
+			pendingsuspended = 1;
+		#if ALPHA_PATCH
 		if (*state == XDG_TOPLEVEL_STATE_FULLSCREEN)
 			pendingfullscreen = 1;
-	#endif // ALPHA_PATCH
+		#endif // ALPHA_PATCH
+	}
 }
 
 static void
@@ -3350,7 +3835,8 @@ registry_global(void *data, struct wl_registry *registry, uint32_t name,
 		xw.wmbase = wl_registry_bind(registry, name, &xdg_wm_base_interface, MIN(version, 6));
 		xdg_wm_base_add_listener(xw.wmbase, &wmbaselistener, NULL);
 	} else if (strcmp(interface, wl_data_device_manager_interface.name) == 0) {
-		xw.datadevmgr = wl_registry_bind(registry, name, &wl_data_device_manager_interface, MIN(version, 3));
+		datadevmgrversion = MIN(version, 3);
+		xw.datadevmgr = wl_registry_bind(registry, name, &wl_data_device_manager_interface, datadevmgrversion);
 	} else if (strcmp(interface, zwp_primary_selection_device_manager_v1_interface.name) == 0) {
 		xw.primselmgr = wl_registry_bind(registry, name, &zwp_primary_selection_device_manager_v1_interface, 1);
 	} else if (strcmp(interface, zxdg_decoration_manager_v1_interface.name) == 0) {
@@ -4491,6 +4977,216 @@ xdrawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og)
 	drawpreedit(cx, cy);
 }
 
+#if KITTY_MULTI_CURSOR_PATCH
+static void
+mc_resolve_color(uint32_t idx, Color *out)
+{
+	if (IS_TRUECOL(idx)) {
+		out->color.red   = (unsigned short)(((idx >> 16) & 0xff) * 257);
+		out->color.green = (unsigned short)(((idx >> 8) & 0xff) * 257);
+		out->color.blue  = (unsigned short)((idx & 0xff) * 257);
+	} else if (idx < dc.collen) {
+		*out = dc.col[idx];
+	} else {
+		*out = dc.col[defaultcs];
+	}
+	out->color.alpha = 0xffff;
+	setpixel(out);
+}
+
+static uint8_t
+mc_effective_shape(uint8_t sh)
+{
+	if (sh != MC_FOLLOW)
+		return sh;
+	switch (win.cursor) {
+	case 3:
+	case 4:
+		return MC_UNDERLINE;
+	case 5:
+	case 6:
+		return MC_BEAM;
+	default:
+		return MC_BLOCK;
+	}
+}
+
+void
+xdrawmulticursors(int cx, int cy)
+{
+	MultiCursorColor tc, cc;
+	uint32_t main_cs, main_text;
+	int y, x;
+
+	if (!tmc_has_cursors())
+		return;
+	#if BLINKING_CURSOR_PATCH
+	if ((win.cursor == 0 || win.cursor == 1 || win.cursor == 3 ||
+	     win.cursor == 5 || win.cursor == 7) && IS_SET(MODE_BLINK))
+		return;
+	#endif // BLINKING_CURSOR_PATCH
+
+	tc = tmc_text_color();
+	cc = tmc_cursor_color();
+
+	if (IS_SET(MODE_REVERSE)) {
+		main_cs = defaultrcs;
+		main_text = defaultcs;
+	} else {
+		#if DYNAMIC_CURSOR_COLOR_PATCH
+		if (BETWEEN(cx, 0, term.col - 1) && BETWEEN(cy, 0, term.row - 1)) {
+			main_cs = term.line[cy][cx].fg;
+			main_text = term.line[cy][cx].bg;
+		} else {
+			main_cs = defaultcs;
+			main_text = defaultbg;
+		}
+		#else
+		main_cs = defaultcs;
+		main_text = defaultbg;
+		#endif // DYNAMIC_CURSOR_COLOR_PATCH
+	}
+
+	for (y = 0; y < term.row; y++) {
+		if (!tmc_row_has_cursors(y))
+			continue;
+		for (x = 0; x < term.col; x++) {
+			uint8_t sh = tmc_cell_shape(x, y);
+			int gx = x;
+			Glyph orig, g;
+			uint32_t cell_fg, cell_bg, cs_col, tx_col;
+			Color drawcol;
+			int bx, by, cw, rev;
+
+			if (!sh)
+				continue;
+			orig = term.line[y][x];
+			if ((orig.mode & ATTR_WDUMMY) && x > 0) {
+				if (tmc_cell_shape(x - 1, y) != MC_NONE)
+					continue;
+				gx = x - 1;
+				orig = term.line[y][gx];
+			}
+			/* Skip only when the main cursor itself is visible at this cell. */
+			if (!IS_SET(MODE_HIDE) && gx == cx && y == cy)
+				continue;
+
+			cell_fg = orig.fg;
+			cell_bg = orig.bg;
+			#if !BOLD_IS_NOT_BRIGHT_PATCH
+			if ((orig.mode & ATTR_BOLD_FAINT) == ATTR_BOLD && BETWEEN(cell_fg, 0, 7))
+				cell_fg += 8;
+			#endif // BOLD_IS_NOT_BRIGHT_PATCH
+			rev = (orig.mode & ATTR_REVERSE) != 0;
+			if (IS_SET(MODE_REVERSE))
+				rev = !rev;
+			if (selected(gx, y)) {
+				#if SELECTION_COLORS_PATCH
+				cell_fg = selectionfg;
+				cell_bg = selectionbg;
+				#else
+				rev = !rev;
+				#endif // SELECTION_COLORS_PATCH
+			}
+			if (rev) {
+				uint32_t tmp = cell_fg;
+				cell_fg = cell_bg;
+				cell_bg = tmp;
+			}
+
+			if (cc.space == MC_COLOR_SPECIAL) {
+				cs_col = cell_fg;
+				tx_col = cell_bg;
+			} else {
+				switch (cc.space) {
+				case MC_COLOR_RGB:
+					cs_col = TRUECOLOR(cc.r, cc.g, cc.b);
+					break;
+				case MC_COLOR_INDEX:
+					cs_col = cc.idx;
+					break;
+				default:
+					cs_col = main_cs;
+					break;
+				}
+				switch (tc.space) {
+				case MC_COLOR_SPECIAL:
+					tx_col = cell_bg;
+					break;
+				case MC_COLOR_RGB:
+					tx_col = TRUECOLOR(tc.r, tc.g, tc.b);
+					break;
+				case MC_COLOR_INDEX:
+					tx_col = tc.idx;
+					break;
+				default:
+					tx_col = main_text;
+					break;
+				}
+			}
+
+			/* Keep block cursor background opaque even when ALPHA_PATCH is enabled. */
+			if (cs_col == defaultbg) {
+				Color bgc = dc.col[defaultbg];
+				cs_col = TRUECOLOR((bgc.color.red >> 8) & 0xff,
+				                   (bgc.color.green >> 8) & 0xff,
+				                   (bgc.color.blue >> 8) & 0xff);
+			}
+			mc_resolve_color(cs_col, &drawcol);
+
+			g = orig;
+			g.mode &= ATTR_BOLD|ATTR_ITALIC|ATTR_UNDERLINE|ATTR_STRUCK|ATTR_WIDE
+			#if BOXDRAW_PATCH
+				|ATTR_BOXDRAW
+			#endif // BOXDRAW_PATCH
+				;
+			if (g.u == 0
+			#if KITTY_GRAPHICS_PATCH
+			    || (orig.mode & ATTR_KITTY_PLACEHOLDER)
+			#endif // KITTY_GRAPHICS_PATCH
+			)
+				g.u = ' ';
+			g.bg = cs_col;
+			g.fg = tx_col;
+
+			#if ANYSIZE_PATCH
+			bx = win.hborderpx + gx * win.cw;
+			by = win.vborderpx + y * win.ch;
+			#else
+			bx = borderpx + gx * win.cw;
+			by = borderpx + y * win.ch;
+			#endif // ANYSIZE_PATCH
+			cw = (g.mode & ATTR_WIDE) ? 2 * win.cw : win.cw;
+
+			#if LIGATURES_PATCH
+			if (curbuf && restoredrows && BETWEEN(y, 0, restoredrowcap - 1))
+				restoredrows[y] = NULL;
+			#endif // LIGATURES_PATCH
+
+			if (IS_SET(MODE_FOCUSED)) {
+				switch (mc_effective_shape(sh)) {
+				case MC_BLOCK:
+					xdrawglyph(g, gx, y);
+					break;
+				case MC_BEAM:
+					drawrect(&drawcol, bx, by, cursorthickness, win.ch);
+					break;
+				case MC_UNDERLINE:
+					drawrect(&drawcol, bx, by + win.ch - cursorthickness,
+					         cw, cursorthickness);
+					break;
+				}
+			} else {
+				drawrect(&drawcol, bx, by, cw - 1, 1);
+				drawrect(&drawcol, bx, by, 1, win.ch - 1);
+				drawrect(&drawcol, bx + cw - 1, by, 1, win.ch - 1);
+				drawrect(&drawcol, bx, by + win.ch - 1, cw, 1);
+			}
+		}
+	}
+}
+#endif // KITTY_MULTI_CURSOR_PATCH
+
 void
 xsetenv(void)
 {
@@ -4566,6 +5262,9 @@ xsettitle(char *p)
 static struct {
 	int valid;
 	int x, y, scr, mode, cursor, selected;
+	#if KITTY_MULTI_CURSOR_PATCH
+	uint32_t mc_gen;
+	#endif // KITTY_MULTI_CURSOR_PATCH
 	Glyph g;
 } drawn;
 
@@ -4582,6 +5281,9 @@ framechanged(void)
 	#if CURSOR_TRAIL_PATCH
 	same = same && !trailneedsframe();
 	#endif
+	#if KITTY_MULTI_CURSOR_PATCH
+	same = same && drawn.mc_gen == tmc_generation();
+	#endif // KITTY_MULTI_CURSOR_PATCH
 	for (y = 0; same && y < term.row; y++)
 		same = !term.dirty[y];
 
@@ -4602,6 +5304,9 @@ framechanged(void)
 	drawn.mode = win.mode;
 	drawn.cursor = win.cursor;
 	drawn.selected = selected(term.c.x, term.c.y);
+	#if KITTY_MULTI_CURSOR_PATCH
+	drawn.mc_gen = tmc_generation();
+	#endif // KITTY_MULTI_CURSOR_PATCH
 	drawn.g = term.line[term.c.y][term.c.x];
 	drawn.valid = 1;
 	return !same;
@@ -4626,6 +5331,10 @@ scrollable(void)
 	if (kgr_has_visible())
 		return 0;
 	#endif // KITTY_GRAPHICS_PATCH
+	#if KITTY_MULTI_CURSOR_PATCH
+	if (tmc_has_cursors())
+		return 0;
+	#endif // KITTY_MULTI_CURSOR_PATCH
 	return lastbuf && lastbuf->width == win.w && lastbuf->height == win.h &&
 		win.ch > 0 && top >= 0 && top + term.row * win.ch <= win.h;
 }
@@ -4705,6 +5414,9 @@ int
 xstartdraw(void)
 {
 	struct timespec now;
+	#if KITTY_MULTI_CURSOR_PATCH
+	int prev_valid = drawn.valid, prev_mode = drawn.mode, prev_cursor = drawn.cursor;
+	#endif // KITTY_MULTI_CURSOR_PATCH
 
 	if (!IS_SET(MODE_VISIBLE))
 		return 0;
@@ -4726,6 +5438,10 @@ xstartdraw(void)
 	#if CURSOR_TRAIL_PATCH
 	trailprepare();
 	#endif
+	#if KITTY_MULTI_CURSOR_PATCH
+	if (tmc_has_cursors() && (!prev_valid || prev_mode != win.mode || prev_cursor != win.cursor))
+		tmc_dirty_rows();
+	#endif // KITTY_MULTI_CURSOR_PATCH
 	/* The preedit is painted over a line as well, and only the cell of the
 	 * old cursor is restored unless ligatures have the whole line drawn. */
 	if (ime.row >= 0)
@@ -4949,6 +5665,9 @@ paintprepare(void)
 	#if CURSOR_TRAIL_PATCH
 	blocked |= trailneedsframe();
 	#endif
+	#if KITTY_MULTI_CURSOR_PATCH
+	blocked |= tmc_has_cursors();
+	#endif // KITTY_MULTI_CURSOR_PATCH
 	enabled = enabled && !blocked && !painted.blocked;
 	if (painted.cols != term.col || painted.rows != term.row) {
 		free(painted.cells);
@@ -5854,6 +6573,10 @@ run(void)
 			FD_SET(paste.fd, &rfd);
 			nfds = MAX(nfds, paste.fd);
 		}
+		if (dndrx.fd >= 0) {
+			FD_SET(dndrx.fd, &rfd);
+			nfds = MAX(nfds, dndrx.fd);
+		}
 		for (i = 0; i < NSENDJOBS; i++) {
 			if (sendjobs[i].data) {
 				FD_SET(sendjobs[i].fd, &wfd);
@@ -5910,6 +6633,11 @@ run(void)
 			pasteread();
 			wlevents++;
 		}
+		if (dndrx.fd >= 0 && FD_ISSET(dndrx.fd, &rfd)) {
+			frameresume();
+			dndread();
+			wlevents++;
+		}
 		for (i = 0; i < NSENDJOBS; i++) {
 			if (sendjobs[i].data && FD_ISSET(sendjobs[i].fd, &wfd))
 				sendqueue_flush(sendjobs[i].fd);
@@ -5961,6 +6689,13 @@ run(void)
 			continue;
 		}
 		#endif // SYNC_PATCH
+
+		if (!IS_SET(MODE_VISIBLE)) {
+			drawing = 0;
+			needdraw = 0;
+			timeout = -1;
+			goto maintenance;
+		}
 
 		/* idle detected or maxlatency exhausted -> draw */
 		timeout = -1;
@@ -6067,7 +6802,7 @@ run(void)
 			timeout = bt;
 		#endif
 		#if KITTY_GRAPHICS_PATCH
-		{
+		if (IS_SET(MODE_VISIBLE)) {
 			double anim_wait = -1.0;
 			int64_t now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 			kgr_next_anim_timeout(now_ms, &anim_wait);

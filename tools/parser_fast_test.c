@@ -139,9 +139,8 @@ static void state(int step)
 	for (size_t i = 0; i < csiescseq.len; i++) hash((uchar)csiescseq.buf[i]);
 	for (int i = 0; i < ESC_ARG_SIZ; i++) {
 		hash(csiescseq.arg[i]);
-		#if UNDERCURL_PATCH
+		hash(csiescseq.ncarg[i]);
 		for (int j = 0; j < CAR_PER_ARG; j++) hash(csiescseq.carg[i][j]);
-		#endif
 	}
 	glyph(term.c.attr);
 	for (unsigned int i = 0; i < LEN(term.trantbl); i++) hash(term.trantbl[i]);
@@ -237,9 +236,8 @@ static void csi_parameters(void)
 		hash(csiescseq.mode[0]); hash(csiescseq.mode[1]);
 		for (int j = 0; j < ESC_ARG_SIZ; j++) {
 			hash(csiescseq.arg[j]);
-			#if UNDERCURL_PATCH
+			hash(csiescseq.ncarg[j]);
 			for (int k = 0; k < CAR_PER_ARG; k++) hash(csiescseq.carg[j][k]);
-			#endif
 		}
 		printf("csi %d %016llx\n", i, (unsigned long long)digest);
 	}
@@ -272,6 +270,9 @@ static void differential(void)
 		#if KITTY_GRAPHICS_PATCH
 		"\033_Ga=T,f=24,s=2,v=2,q=2;////////////////\033\\text",
 		"\033[38;5;1m\xf4\x8e\xbb\xae\xcc\x85\xcc\x8d\033[m",
+		#endif
+		#if KITTY_MULTI_CURSOR_PATCH
+		"\033[>29;2:2:3 q\033[>1;4:1:1:2:2 q\033[>0;4 q",
 		#endif
 	};
 	/* A one-column grid exercises the zero-length fast-run fallback. Keep
@@ -384,6 +385,135 @@ static void regressions(void)
 		out[nr] = '\0';
 		assert(strcmp(out, want) == 0);
 	}
+	/* DECRQM (CSI ? Ps $ p and CSI Ps $ p) */
+	{
+		int pfd[2], saved_cmdfd = cmdfd;
+		char out[1024];
+		ssize_t nr;
+		char want[1024];
+		assert(pipe(pfd) == 0);
+		cmdfd = pfd[1];
+		feed("\033c");
+		feed("\033[?1$p\033[?1h\033[?1$p\033[?1l");
+		feed("\033[?5$p\033[?6$p\033[?6h\033[?6$p\033[?6l");
+		feed("\033[?7$p\033[?7l\033[?7$p\033[?7h");
+		feed("\033[?9$p\033[?25$p\033[?25l\033[?25$p\033[?25h");
+		feed("\033[?47$p\033[?1047$p\033[?1049$p\033[?1049h\033[?1049$p\033[?1049l");
+		feed("\033[?1000$p\033[?1002$p\033[?1003$p\033[?1004$p");
+		feed("\033[?1006$p\033[?1006h\033[?1006$p\033[?1006l");
+		feed("\033[?1034$p\033[?2004$p\033[?2004h\033[?2004$p\033[?2004l");
+		feed("\033[?2026$p\033[?2026h\033[?2026$p\033[?2026l");
+		feed("\033[?9999$p");
+		feed("\033[2$p\033[4$p\033[4h\033[4$p\033[4l");
+		feed("\033[12$p\033[12l\033[12$p\033[12h");
+		feed("\033[20$p\033[20h\033[20$p\033[20l");
+		feed("\033[99$p");
+		cmdfd = saved_cmdfd;
+		close(pfd[1]);
+		nr = read(pfd[0], out, sizeof out - 1);
+		close(pfd[0]);
+		assert(nr > 0);
+		out[nr] = '\0';
+		snprintf(want, sizeof want,
+			"\033[?1;2$y\033[?1;1$y"
+			"\033[?5;2$y\033[?6;2$y\033[?6;1$y"
+			"\033[?7;1$y\033[?7;2$y"
+			"\033[?9;2$y\033[?25;1$y\033[?25;2$y"
+			"\033[?47;2$y\033[?1047;2$y\033[?1049;2$y\033[?1049;1$y"
+			"\033[?1000;2$y\033[?1002;2$y\033[?1003;2$y\033[?1004;2$y"
+			"\033[?1006;2$y\033[?1006;1$y"
+			"\033[?1034;2$y\033[?2004;2$y\033[?2004;1$y"
+			"%s"
+			"\033[?9999;0$y"
+			"\033[2;2$y\033[4;2$y\033[4;1$y"
+			"\033[12;1$y\033[12;2$y"
+			"\033[20;2$y\033[20;1$y"
+			"\033[99;0$y",
+			#if SYNC_PATCH
+			"\033[?2026;2$y\033[?2026;1$y"
+			#else
+			"\033[?2026;0$y\033[?2026;0$y"
+			#endif
+		);
+		if (strcmp(out, want) != 0) {
+			fprintf(stderr, "DECRQM mismatch:\ngot:  ");
+			for (const char *p = out; *p; p++)
+				fprintf(stderr, *p == '\033' ? "\\e" : "%c", *p);
+			fprintf(stderr, "\nwant: ");
+			for (const char *p = want; *p; p++)
+				fprintf(stderr, *p == '\033' ? "\\e" : "%c", *p);
+			fprintf(stderr, "\n");
+			abort();
+		}
+	}
+
+	/* SGR colon subparameters (ISO 8613-6) and semicolon forms */
+	feed("\033c");
+	feed("\033[38:2::10:20:30mA");
+	assert(term.line[0][0].fg == TRUECOLOR(10, 20, 30));
+	feed("\033[38:2:0:11:22:33mB");
+	assert(term.line[0][1].fg == TRUECOLOR(11, 22, 33));
+	feed("\033[38:2:12:23:34mC");
+	assert(term.line[0][2].fg == TRUECOLOR(12, 23, 34));
+	feed("\033[38:2::15::45mD");
+	assert(term.line[0][3].fg == TRUECOLOR(15, 0, 45));
+	feed("\033[38:2::10:20:30:0:0mE");
+	assert(term.line[0][4].fg == TRUECOLOR(10, 20, 30));
+	feed("\033[38:5:196mF");
+	assert(term.line[0][5].fg == 196);
+	feed("\033[48:2::40:50:60mG");
+	assert(term.line[0][6].bg == TRUECOLOR(40, 50, 60));
+	feed("\033[48:5:21mH");
+	assert(term.line[0][7].bg == 21);
+	feed("\033[0;1;38:2::1:2:3;48:5:9;4:3;58:2::4:5:6mI");
+	assert(term.line[0][8].mode & ATTR_BOLD);
+	assert(term.line[0][8].fg == TRUECOLOR(1, 2, 3));
+	assert(term.line[0][8].bg == 9);
+	assert(term.line[0][8].mode & ATTR_UNDERLINE);
+	#if UNDERCURL_PATCH
+	assert(UL_STYLE(term.line[0][8].ul) == 3);
+	assert(UL_CTYPE(term.line[0][8].ul) == UC_RGB);
+	assert(UL_RGB(term.line[0][8].ul) == 0x040506);
+	#endif
+	feed("\033[4:0mJ");
+	assert(!(term.line[0][9].mode & ATTR_UNDERLINE));
+	feed("\033[4:3;58:2::100:150:200mK");
+	#if UNDERCURL_PATCH
+	assert(UL_CTYPE(term.line[0][10].ul) == UC_RGB);
+	assert(UL_RGB(term.line[0][10].ul) == 0x6496c8);
+	#endif
+	feed("\033[58:2:10:20:30mL");
+	#if UNDERCURL_PATCH
+	assert(UL_CTYPE(term.line[0][11].ul) == UC_RGB);
+	assert(UL_RGB(term.line[0][11].ul) == 0x0a141e);
+	#endif
+	feed("\033[58:5:42mM");
+	#if UNDERCURL_PATCH
+	assert(UL_CTYPE(term.line[0][12].ul) == UC_INDEX);
+	assert(UL_RGB(term.line[0][12].ul) == 42);
+	#endif
+	feed("\033[58;2;70;80;90mN");
+	#if UNDERCURL_PATCH
+	assert(UL_CTYPE(term.line[0][13].ul) == UC_RGB);
+	assert(UL_RGB(term.line[0][13].ul) == 0x46505a);
+	#endif
+	feed("\033[58;5;77mO");
+	#if UNDERCURL_PATCH
+	assert(UL_CTYPE(term.line[0][14].ul) == UC_INDEX);
+	assert(UL_RGB(term.line[0][14].ul) == 77);
+	#endif
+	feed("\033[59mP");
+	#if UNDERCURL_PATCH
+	assert(UL_CTYPE(term.line[0][15].ul) == UC_NONE);
+	#endif
+	/* Invalid colon values must be ignored without corrupting state. */
+	feed("\033[38:2::7:8:9;4:3m\033[38:2::300:0:0;38:5:999;4:99mQ");
+	assert(term.line[0][16].fg == TRUECOLOR(7, 8, 9));
+	assert(term.line[0][16].mode & ATTR_UNDERLINE);
+	#if UNDERCURL_PATCH
+	assert(UL_STYLE(term.line[0][16].ul) == 3);
+	#endif
+	feed("\033[0m");
 	feed("\033c");
 }
 #endif

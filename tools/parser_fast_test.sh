@@ -37,7 +37,7 @@ for key, value in [('REFLOW_PATCH', v != 'no-reflow'), ('SYNC_PATCH', v == 'sync
     s, n = re.subn(r'(#define ' + key + r')\s+\d+', lambda m: m[1] + ' ' + str(int(value)), s)
     assert n == 1
 if v == 'minimal':
-    for key in ('KITTY_GRAPHICS_PATCH', 'UNDERCURL_PATCH', 'BOXDRAW_PATCH', 'KEYBOARDSELECT_PATCH'):
+    for key in ('KITTY_GRAPHICS_PATCH', 'KITTY_MULTI_CURSOR_PATCH', 'UNDERCURL_PATCH', 'BOXDRAW_PATCH', 'KEYBOARDSELECT_PATCH'):
         s, n = re.subn(r'(#define ' + key + r')\s+\d+', lambda m: m[1] + ' 0', s)
         assert n == 1
 Path('patches.h').write_text(s)

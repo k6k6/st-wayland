@@ -30,3 +30,6 @@
 #if OSC7_PATCH
 #include "osc7.c"
 #endif
+#if KITTY_MULTI_CURSOR_PATCH
+#include "multicursor.c"
+#endif

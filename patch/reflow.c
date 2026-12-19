@@ -799,6 +799,9 @@ tresize(int col, int row)
 		tresizealt(col, row);
 	else
 		tresizedef(col, row);
+	#if KITTY_MULTI_CURSOR_PATCH
+	tmc_resize(col, row);
+	#endif // KITTY_MULTI_CURSOR_PATCH
 }
 
 void

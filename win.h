@@ -63,6 +63,9 @@ enum {
 void xdrawkittyimages(int layer);
 void xdrawline_pass(Line, int, int, int, int);
 #endif // KITTY_GRAPHICS_PATCH
+#if KITTY_MULTI_CURSOR_PATCH
+void xdrawmulticursors(int, int);
+#endif // KITTY_MULTI_CURSOR_PATCH
 #if REFLOW_PATCH && KEYBOARDSELECT_PATCH
 void xdrawglyph(Glyph, int, int);
 #endif // KEYBOARDSELECT_PATCH
