@@ -68,73 +68,82 @@ jump(void)
 	fresh();
 	update(2, 2, 0, blank);
 	update(14, 6, 100, blank);
-	assert(trail.valid && trail.active && trailneedsframe());
+	assert(trail.valid && trail.active && trail.count == 2 && trailneedsframe());
 }
 
 static void
 settled(void)
 {
+	TrailNode head = trailnode_from_rect(trail.target);
 	assert(!trail.active && !trailneedsframe());
-	for (int i = 0; i < 4; i++) {
-		assert(fabs(trail.corner[i].x - trail.target[i].x) < 0.5);
-		assert(fabs(trail.corner[i].y - trail.target[i].y) < 0.5);
-	}
+	assert(trail.count == 1);
+	assert(fabs(trail.nodes[0].x - head.x) < 0.5);
+	assert(fabs(trail.nodes[0].y - head.y) < 0.5);
 }
 
 static void
 timing(void)
 {
-	TrailPoint expected[4];
+	TrailNode saved;
+	double len_big, len_small, startlen;
+
 	fresh();
 	update(2, 2, 0, blank);
-	assert(trail.valid && !trailneedsframe());
+	assert(trail.valid && trail.count == 1 && !trailneedsframe());
 	update(14, 2, 20, blank); /* Insufficient dwell. */
-	assert(!trail.active);
+	assert(!trail.active && trail.count == 1);
 	update(15, 2, 120, blank); /* Ordinary single-cell typing. */
-	assert(!trail.active);
+	assert(!trail.active && trail.count == 1);
 	update(17, 2, 220, blank);
-	assert(trail.active);
+	assert(trail.active && trail.count == 2);
+	startlen = trailpathlen();
 	advance(320);
-	/* Leading corners converge faster, without a fixed arrival time. */
-	assert(fabs(trail.corner[1].x - trail.target[1].x) < 0.5);
-	assert(trail.target[0].x - trail.corner[0].x > 0.5);
-	advance(620); settled();
+	assert(trail.active && trailpathlen() < startlen);
+	advance(800);
+	settled();
+
 	fresh(); update(2, 2, 0, blank); update(2, 4, 100, blank);
-	assert(trail.active); /* Per-axis threshold, also vertical. */
+	assert(trail.active && trail.count == 2); /* Per-axis threshold, also vertical. */
 	fresh(); cursortrail = 0;
 	update(2, 2, 0, blank); update(20, 8, 100, blank);
-	assert(!trail.valid && !trailneedsframe());
+	assert(!trail.valid && trail.count == 0 && !trailneedsframe());
 
+	/* Retargeting in flight preserves tail position and frame clock. */
 	jump(); advance(150);
-	memcpy(expected, trail.corner, sizeof expected);
-	/* Chase a new target from the last rendered positions, retaining the
-	 * frame clock rather than restarting a fixed-duration interpolation. */
+	saved = trail.nodes[0];
 	update(1, 8, 160, blank);
-	assert(trail.active && !memcmp(trail.corner, expected, sizeof expected));
+	assert(trail.active && trail.count == 3);
+	assert(fabs(trail.nodes[0].x - saved.x) < 1e-9);
+	assert(fabs(trail.nodes[0].y - saved.y) < 1e-9);
 	assert(trail.updated.tv_nsec == stamp(150).tv_nsec);
 	advance(176);
-	assert(memcmp(trail.corner, expected, sizeof expected));
-	advance(800); settled();
+	assert(trail.nodes[0].x != saved.x || trail.nodes[0].y != saved.y);
+	advance(1000); settled();
 
-	/* With equal decays the exponential is independent of frame partition. */
-	jump(); cursortraildecay[0] = cursortraildecay[1] = 400;
-	advance(250); memcpy(expected, trail.corner, sizeof expected);
-	jump(); cursortraildecay[0] = cursortraildecay[1] = 400;
-	for (int i = 110; i <= 250; i += 10) advance(i);
-	for (int i = 0; i < 4; i++) {
-		assert(fabs(trail.corner[i].x - expected[i].x) < 0.0001);
-		assert(fabs(trail.corner[i].y - expected[i].y) < 0.0001);
-	}
+	/* Exponential arc-length retraction is independent of frame partition. */
+	jump();
+	advance(250);
+	len_big = trailpathlen();
+	jump();
+	for (int i = 110; i <= 250; i += 10)
+		advance(i);
+	len_small = trailpathlen();
+	assert(fabs(len_big - len_small) < 0.001);
+
 	/* A long dwell does not consume an animation before its first frame. */
 	fresh(); update(2, 2, 0, blank);
-	memcpy(expected, trail.corner, sizeof expected);
+	saved = trail.nodes[0];
 	update(14, 2, 10000, blank); advance(10000);
-	assert(trail.active && !memcmp(trail.corner, expected, sizeof expected));
-	advance(10016); assert(memcmp(trail.corner, expected, sizeof expected));
+	assert(trail.active && trail.count == 2);
+	assert(fabs(trail.nodes[0].x - saved.x) < 1e-9);
+	assert(fabs(trail.nodes[0].y - saved.y) < 1e-9);
+	advance(10016);
+	assert(trail.nodes[0].x > saved.x);
 
+	/* Invalid decay parameters fall back cleanly and settle. */
 	fresh(); cursortraildecay[0] = NAN; cursortraildecay[1] = -10;
 	update(2, 2, 0, blank); update(14, 2, 100, blank);
-	advance(200); settled();
+	advance(300); settled();
 }
 
 static void
@@ -146,10 +155,10 @@ contexts(void)
 	jump(); win.mode |= MODE_HIDE; trailprepare();
 	assert(trail.valid && trail.active);
 	paint(180);
-	assert(trail.valid && !trail.active && !trail.painted);
+	assert(trail.valid && !trail.active && !trail.painted && trail.count == 1);
 	assert(!trailneedsframe());
 	win.mode &= ~MODE_HIDE;
-	jump(); focusout(); assert(!trail.active && !trail.valid);
+	jump(); focusout(); assert(!trail.active && !trail.valid && !trail.count);
 	jump(); ime.preedit = "preedit"; trailprepare();
 	assert(!trail.active); ime.preedit = NULL;
 	#if REFLOW_PATCH || SCROLLBACK_PATCH
@@ -161,7 +170,7 @@ contexts(void)
 	assert(trail.active && trail.screen == otherlines);
 	term.line = lines;
 	jump(); win.cw++; update(18, 8, 200, blank);
-	assert(!trail.active); win.cw--;
+	assert(!trail.active && trail.count == 1); win.cw--;
 	jump(); xsetmode(1, MODE_HIDE); trailprepare();
 	assert(trail.valid && trail.active); /* Hidden, not forgotten. */
 	jump(); xsetmode(1, MODE_HIDE); xsetmode(0, MODE_HIDE);
@@ -189,54 +198,42 @@ contexts(void)
 static void
 screenentry(void)
 {
-	TrailPoint old[4];
-	int i;
+	TrailNode old;
 
-	/* Entering a full screen TUI is the moment the trail is meant to be seen:
-	 * "\033[?1049h\033[H\033[2J" swaps to the alternate screen, positions the
-	 * cursor somewhere else and the trail has to fly from the shell cursor to
-	 * the new cell. It used to snap, because term.line changed. */
+	/* Entering a full screen TUI animates from the shell cursor to the new cell. */
 	fresh(); update(5, 9, 0, blank);
-	memcpy(old, trail.target, sizeof old);
+	old = trailnode_from_rect(trail.target);
 	term.line = otherlines;
 	update(6, 1, 10, blank); /* dwell 10 ms < cursortrail 40: skip guard */
 	assert(trail.active && trailneedsframe() && trail.screen == otherlines);
-	for (i = 0; i < 4; i++) {
-		assert(fabs(trail.corner[i].x - old[i].x) < 1e-9);
-		assert(fabs(trail.corner[i].y - old[i].y) < 1e-9);
-	}
-	advance(600);
+	assert(fabs(trail.nodes[0].x - old.x) < 1e-9);
+	assert(fabs(trail.nodes[0].y - old.y) < 1e-9);
+	advance(800);
 	assert(!trail.active && !trailneedsframe());
 
-	/* The threshold guard is bypassed too: a settlement long enough to pass
-	 * the dwell rule, but only one cell apart across the screen swap. */
+	/* The threshold guard is bypassed too across the screen swap. */
 	fresh(); update(5, 4, 0, blank);
-	memcpy(old, trail.target, sizeof old);
+	old = trailnode_from_rect(trail.target);
 	term.line = otherlines;
 	update(6, 4, 200, blank);
 	assert(trail.active);
-	for (i = 0; i < 4; i++)
-		assert(fabs(trail.corner[i].x - old[i].x) < 1e-9);
-	advance(600);
+	assert(fabs(trail.nodes[0].x - old.x) < 1e-9);
+	advance(800);
 	assert(!trail.active);
 
 	/* Leaving the TUI animates back to the shell prompt just the same. */
 	fresh(); update(20, 3, 0, blank);
-	memcpy(old, trail.target, sizeof old);
+	old = trailnode_from_rect(trail.target);
 	term.line = otherlines;
 	update(3, 9, 20, blank);
 	assert(trail.active && trail.screen == otherlines);
-	for (i = 0; i < 4; i++)
-		assert(fabs(trail.corner[i].x - old[i].x) < 1e-9);
-	advance(600);
+	assert(fabs(trail.nodes[0].x - old.x) < 1e-9);
+	advance(800);
 	assert(!trail.active);
 
-	/* Neovim brackets the redraw with "\033[?25l" / "\033[?25h" and moves the
-	 * cursor in between. A frame that lands in the hidden phase must neither
-	 * paint nor forget the shell position, so the frame that shows the cursor
-	 * again still animates the whole distance. */
+	/* Hidden frame between shell and alternate screen preserves origin. */
 	fresh(); update(5, 9, 0, blank);
-	memcpy(old, trail.target, sizeof old);
+	old = trailnode_from_rect(trail.target);
 	win.mode |= MODE_HIDE;
 	term.line = otherlines;
 	trailprepare();
@@ -246,11 +243,9 @@ screenentry(void)
 	win.mode &= ~MODE_HIDE;
 	update(20, 3, 100, blank);
 	assert(trail.active && trailneedsframe());
-	for (i = 0; i < 4; i++) {
-		assert(fabs(trail.corner[i].x - old[i].x) < 1e-9);
-		assert(fabs(trail.corner[i].y - old[i].y) < 1e-9);
-	}
-	advance(600);
+	assert(fabs(trail.nodes[0].x - old.x) < 1e-9);
+	assert(fabs(trail.nodes[0].y - old.y) < 1e-9);
+	advance(800);
 	assert(!trail.active);
 	term.line = lines;
 }
@@ -258,61 +253,44 @@ screenentry(void)
 static void
 restyles(void)
 {
-	TrailPoint bar[4];
-	int i, ox = 14, oy = 6;
+	TrailNode bar, block;
+	int ox = 14, oy = 6;
 
 	/* Neovim emits DECSCUSR in the same write as the cursor move of the new
-	 * mode: "\033[2 q\033[1;15H" leaving insert mode, "\033[6 q" when
-	 * entering it. Both moves must animate, starting from the old shape. */
+	 * mode. Both moves must animate, starting from the old shape node. */
 	fresh(); win.cursor = 6;
 	update(ox, oy, 0, blank);
-	assert(trail.valid && !trail.active);
-	assert(trail.target[1].x - trail.target[0].x == cursorthickness);
-	memcpy(bar, trail.corner, sizeof bar);
+	assert(trail.valid && !trail.active && trail.count == 1);
+	bar = trail.nodes[0];
+	assert(bar.w == cursorthickness);
 	assert(!xsetcursor(2)); /* \033[2 q */
 	update(ox - 1, oy, 200, blank);
-	assert(trail.active && trailneedsframe());
-	for (i = 0; i < 4; i++) {
-		assert(fabs(trail.corner[i].x - bar[i].x) < 1e-9);
-		assert(fabs(trail.corner[i].y - bar[i].y) < 1e-9);
-	}
-	/* Bar -> block: the new target is one full cell wide, one cell left. */
-	assert(trail.target[1].x - trail.target[0].x == win.cw);
-	assert(trail.target[2].y - trail.target[1].y == win.ch);
-	advance(300);
-	/* Moving left: leading corners converge sooner than the trailing edge. */
-	assert(fabs(trail.corner[0].x - trail.target[0].x) < 0.5);
-	assert(fabs(trail.corner[0].x - (bar[0].x - win.cw)) < 0.5);
-	assert(trail.corner[1].x > trail.target[1].x);
-	assert(trail.corner[1].x <= bar[1].x);
-	advance(600);
-	assert(!trail.active && !trailneedsframe());
-	for (i = 0; i < 4; i++) {
-		assert(fabs(trail.corner[i].x - trail.target[i].x) < 0.5);
-		assert(fabs(trail.corner[i].y - trail.target[i].y) < 0.5);
-	}
+	assert(trail.active && trail.count == 2 && trailneedsframe());
+	assert(fabs(trail.nodes[0].x - bar.x) < 1e-9);
+	assert(fabs(trail.nodes[0].y - bar.y) < 1e-9);
+	assert(trail.nodes[0].w == cursorthickness);
+	assert(trail.nodes[1].w == win.cw && trail.nodes[1].h == win.ch);
+	advance(800);
+	settled();
 
 	/* The reverse direction: block -> bar, moving right. */
+	block = trail.nodes[0];
 	assert(!xsetcursor(6));
-	update(ox, oy, 900, blank);
-	assert(trail.active);
-	assert(fabs(trail.corner[2].y - trail.corner[1].y - win.ch) < 0.0001);
-	assert(trail.target[1].x - trail.target[0].x == cursorthickness);
-	advance(1300);
-	assert(!trail.active);
-	for (i = 0; i < 4; i++) {
-		assert(fabs(trail.corner[i].x - trail.target[i].x) < 0.5);
-		assert(fabs(trail.corner[i].y - trail.target[i].y) < 0.5);
-	}
+	update(ox, oy, 1000, blank);
+	assert(trail.active && trail.count == 2);
+	assert(fabs(trail.nodes[0].w - block.w) < 0.5);
+	assert(trail.nodes[1].w == cursorthickness);
+	advance(1800);
+	settled();
 
 	/* A shape-only change draws no trail, but must not stall a later move. */
 	fresh(); update(ox, oy, 0, blank);
-	win.cursor = 6; /* e.g. a TUI editor applying a configured shape */
+	win.cursor = 6;
 	update(ox, oy, 100, blank);
-	assert(!trail.active && trail.valid);
-	assert(trail.corner[1].x - trail.corner[0].x == cursorthickness);
+	assert(!trail.active && trail.valid && trail.count == 1);
+	assert(trail.nodes[0].w == cursorthickness);
 	update(ox + 4, oy, 300, blank);
-	assert(trail.active);
+	assert(trail.active && trail.count == 2);
 }
 
 static void
@@ -329,7 +307,7 @@ shapes(void)
 	assert(trail.target[1].x - trail.target[0].x == win.cw);
 	assert(trail.target[2].y - trail.target[1].y == cursorthickness);
 	fresh(); win.cursor = 7; update(2, 2, 0, blank);
-	assert(!trail.valid); /* Special st glyph cursor is left alone. */
+	assert(!trail.valid && !trail.count); /* Special st glyph cursor is left alone. */
 }
 
 static uint32_t
@@ -344,6 +322,18 @@ clearbuffer(void)
 {
 	Color c = {.color = {0x1111, 0x2222, 0x3333, 0xffff}, .pixel = 0xff112233};
 	wlfillrect(&c, 0, 0, win.w, win.h);
+	damageclear(&buffers[0].damage);
+}
+
+static int
+isdamaged(int x, int y)
+{
+	for (unsigned int i = 0; i < buffers[0].damage.count; i++) {
+		DamageRect r = buffers[0].damage.rects[i];
+		if (x >= r.x1 && x < r.x2 && y >= r.y1 && y < r.y2)
+			return 1;
+	}
+	return 0;
 }
 
 static void
@@ -355,25 +345,21 @@ pixelsandcleanup(void)
 	#endif
 	clearbuffer(); jump(); paint(130);
 	assert(trail.painted && trailneedsframe());
-	int damaged = 0;
-	for (unsigned int i = 0; i < buffers[0].damage.count; i++) {
-		DamageRect r = buffers[0].damage.rects[i];
-		if (r.x1 <= trail.x1 && r.y1 <= trail.y1 &&
-		    r.x2 >= trail.x2 && r.y2 >= trail.y2)
-			damaged = 1;
-	}
-	assert(damaged);
 	for (int y = 0; y < win.h; y++) {
 		for (int x = 0; x < win.w; x++) {
 			int target = x >= bw + 14 * win.cw && x < bw + 15 * win.cw &&
 				y >= bh + 6 * win.ch && y < bh + 7 * win.ch;
 			uint32_t p = pixel(x, y);
 			if (target || x < bw || x >= bw + win.tw ||
-			    y < bh || y >= bh + win.th) assert(p == 0xff112233);
-			if (p != 0xff112233) changed++;
+			    y < bh || y >= bh + win.th)
+				assert(p == 0xff112233);
+			if (p != 0xff112233) {
+				assert(isdamaged(x, y));
+				changed++;
+			}
 		}
 	}
-	assert(changed > win.cw * win.ch);
+	assert(changed > win.cw * win.ch / 2);
 	first = (trail.y1 - bh) / win.ch;
 	last = (trail.y2 - 1 - bh) / win.ch;
 	trailreset(); assert(trailneedsframe());
@@ -393,155 +379,201 @@ pixelsandcleanup(void)
 	term.nscrolls = 0; memset(dirty, 0, sizeof dirty);
 	#endif
 	/* Settle after a painted frame: exactly one restoration, then idle. */
-	jump(); paint(130); trailprepare(); update(14, 6, 500, blank); paint(500);
+	jump(); paint(130); trailprepare(); update(14, 6, 800, blank); paint(800);
 	assert(!trail.active && !trail.painted && !trailneedsframe());
 }
 
-#ifdef CURSORTRAIL_KITTY_REFERENCE
-#include "cursortrail-reference.h"
-
 static void
-kittyreference(void)
-{
-	const int map[] = {1, 2, 3, 0}; /* kitty TR BR BL TL -> st TL TR BR BL */
-	const long periods[] = {16666667, 6944444, 11000000};
-	const int targets[][2] = {{20, 2}, {2, 8}, {20, 8}};
-	const int widths[] = {win.w, 1920, 1080}, heights[] = {win.h, 1080, 1920};
-	int savedw = win.w, savedh = win.h, frames = 0;
-	double maxerror = 0;
-	KittyReferenceScreen screen = {
-		.cell_size = {win.cw, win.ch}, .modes = {true}
-	};
-	KittyReferenceWindow window = {.render_data = {&screen}};
-	KittyReferenceOSWindow os = {0};
-
-	for (int aspect = 0; aspect < 3; aspect++) {
-		win.w = widths[aspect]; win.h = heights[aspect];
-		for (int shape = 2; shape <= 6; shape += 2)
-		for (int rate = 0; rate < 3; rate++)
-		for (int move = 0; move < 3; move++) {
-			fresh(); win.cursor = shape;
-			update(2, 2, 0, blank);
-			update(targets[move][0], targets[move][1], 100, blank);
-			KittyReferenceTrail ref = {.opacity = 1, .needs_render = true,
-				.updated_at = 100100000000LL};
-			for (int i = 0; i < 4; i++) {
-				ref.corner_x[i] = -1.f + (float)trail.corner[map[i]].x * (2.f / win.w);
-				ref.corner_y[i] = 1.f - (float)trail.corner[map[i]].y * (2.f / win.h);
-			}
-			kitty_reference_options.cursor_trail_decay_fast = cursortraildecay[0] / 1000;
-			kitty_reference_options.cursor_trail_decay_slow = cursortraildecay[1] / 1000;
-			int64_t ns = 100100000000LL;
-			for (int frame = 0; frame < 200; frame++) {
-				/* The third schedule deliberately varies frame intervals. */
-				ns += periods[rate] + (rate == 2 ? (frame % 3) * 4000000 : 0);
-				struct timespec now = {.tv_sec = ns / 1000000000,
-					.tv_nsec = ns % 1000000000};
-				if (frame == 3 || frame == 7) {
-					/* Mid-flight reversal and another turn; keep both clocks. */
-					trailupdate(frame == 3 ? 3 : 18, frame == 3 ? 7 : 3,
-						blank, red, &now);
-				}
-				ref.cursor_edge_x[0] = -1.f + (float)trail.target[0].x * (2.f / win.w);
-				ref.cursor_edge_x[1] = -1.f + (float)trail.target[2].x * (2.f / win.w);
-				ref.cursor_edge_y[0] = 1.f - (float)trail.target[0].y * (2.f / win.h);
-				ref.cursor_edge_y[1] = 1.f - (float)trail.target[2].y * (2.f / win.h);
-				ndc_coords g = {.dx = 2.f * win.cw / win.w,
-					.dy = 2.f * win.ch / win.h};
-				update_cursor_trail_corners(&ref, g, ns, &os, &window);
-				ref.updated_at = ns;
-				update_cursor_trail_needs_render(&ref, &window, g);
-				trailadvance(&now);
-				for (int i = 0; i < 4; i++) {
-					double x = (ref.corner_x[i] + 1.f) * (win.w / 2.0);
-					double y = (1.f - ref.corner_y[i]) * (win.h / 2.0);
-					double error = MAX(fabs(trail.corner[map[i]].x - x),
-						fabs(trail.corner[map[i]].y - y));
-					maxerror = MAX(error, maxerror);
-					if (error >= 0.001)
-						fprintf(stderr, "reference mismatch aspect=%d shape=%d rate=%d move=%d frame=%d corner=%d error=%.9f st=(%.9f,%.9f) kitty=(%.9f,%.9f)\n",
-							aspect, shape, rate, move, frame, i, error,
-							trail.corner[map[i]].x, trail.corner[map[i]].y, x, y);
-					assert(error < 0.001);
-				}
-				assert(trail.active == ref.needs_render);
-				frames++;
-				if (!trail.active) break;
-			}
-			assert(!trail.active);
-		}
-	}
-	win.w = savedw; win.h = savedh;
-	printf("kitty source %s: %d frames, max corner error %.6f px; ",
-		KITTY_REFERENCE_SHA, frames, maxerror);
-}
-#endif
-
-static void
-quadpixels(void)
+lturn_ribbon(void)
 {
 	int bw = borderpx, bh = borderpx;
 	#if ANYSIZE_PATCH
 	bw = win.hborderpx; bh = win.vborderpx;
 	#endif
-	/* The ribbon must connect a detached moving rectangle to the target. */
-	fresh(); update(20, 5, 0, blank);
-	for (int i = 0; i < 4; i++) trail.corner[i].x -= 8 * win.cw;
-	trail.active = 1; trail.updated = stamp(100);
-	trail.color.color.alpha = 0x2000;
-	clearbuffer(); paint(100);
-	assert(pixel(bw + 12 * win.cw + win.cw / 2, bh + 5 * win.ch + win.ch / 2) == red.pixel);
-	assert(pixel(bw + 17 * win.cw, bh + 5 * win.ch + win.ch / 2) == red.pixel);
-	assert(trail.x2 == trail.target[2].x);
+	fresh();
+	update(2, 2, 0, blank);
+	update(2, 8, 100, blank);
+	update(20, 8, 100, blank);
+	assert(trail.active && trail.count == 3);
+	clearbuffer();
+	paint(100);
+	assert(trail.painted);
+	/* Both legs of the L-turn are painted. */
+	assert(pixel(bw + 2 * win.cw + win.cw / 2, bh + 5 * win.ch + win.ch / 2) != 0xff112233);
+	assert(pixel(bw + 12 * win.cw + win.cw / 2, bh + 8 * win.ch + win.ch / 2) != 0xff112233);
+	/* No giant convex hull cutting diagonally across unvisited cells. */
+	assert(pixel(bw + 10 * win.cw + win.cw / 2, bh + 4 * win.ch + win.ch / 2) == 0xff112233);
+	assert(pixel(bw + 14 * win.cw + win.cw / 2, bh + 5 * win.ch + win.ch / 2) == 0xff112233);
+	/* Live cursor rectangle remains untouched. */
+	assert(pixel(bw + 20 * win.cw + win.cw / 2, bh + 8 * win.ch + win.ch / 2) == 0xff112233);
+	/* Every modified pixel is covered by damage rects. */
+	for (int y = 0; y < win.h; y++)
+		for (int x = 0; x < win.w; x++)
+			if (pixel(x, y) != 0xff112233)
+				assert(isdamaged(x, y));
+}
+
+static void
+coalescing(void)
+{
+	fresh();
+	update(2, 5, 0, blank);
+	update(6, 5, 100, blank);
+	update(10, 5, 100, blank);
+	update(18, 5, 100, blank);
+	assert(trail.active && trail.count == 2);
+
+	/* Zig-zag turns past TRAIL_MAX_NODES must never overflow. */
+	fresh();
+	update(2, 2, 0, blank);
+	for (int i = 0; i < TRAIL_MAX_NODES + 8; i++) {
+		int x = (i % 2 == 0) ? 2 + (i % 16) : 18 - (i % 12);
+		int y = (i % 4 < 2) ? 2 : 8;
+		update(x, y, 100, blank);
+		assert(trail.count >= 1 && trail.count <= TRAIL_MAX_NODES);
+	}
+	clearbuffer();
+	paint(100);
+	assert(trail.painted);
+}
+
+static void
+reversal(void)
+{
+	int bw = borderpx, bh = borderpx;
+	#if ANYSIZE_PATCH
+	bw = win.hborderpx; bh = win.vborderpx;
+	#endif
+	fresh();
 	cursortrailopacity = 0.5;
-	clearbuffer(); paint(100);
-	uint32_t blended = pixel(bw + 17 * win.cw, bh + 5 * win.ch + win.ch / 2);
-	assert((blended >> 24) == 255);
-	assert(((blended >> 16) & 255) >= 135 && ((blended >> 16) & 255) <= 137);
-	assert(((blended >> 8) & 255) == 17);
-	assert((blended & 255) >= 25 && (blended & 255) <= 26);
-	assert(pixel(trail.target[0].x + 1, bh + 5 * win.ch + win.ch / 2) == 0xff112233);
-	cursortrailopacity = 0;
-	clearbuffer(); paint(100);
-	assert(pixel(bw + 17 * win.cw, bh + 5 * win.ch + win.ch / 2) == 0xff112233);
+	update(2, 5, 0, blank);
+	update(20, 5, 100, blank);
+	update(8, 5, 100, blank);
+	assert(trail.active && trail.count == 3);
+	clearbuffer();
+	paint(100);
+	assert(trail.painted);
+	/* Overlapping reversal must never exceed cursortrailopacity = 0.5. */
+	for (int y = 0; y < win.h; y++) {
+		for (int x = 0; x < win.w; x++) {
+			uint32_t p = pixel(x, y);
+			int r = (p >> 16) & 255;
+			assert(r <= 137);
+		}
+	}
+	/* Live cursor at (8, 5) stays untouched. */
+	assert(pixel(bw + 8 * win.cw + win.cw / 2, bh + 5 * win.ch + win.ch / 2) == 0xff112233);
+}
 
-	/* Full opacity remains available, with the live cursor masked out. */
-	fresh(); update(10, 5, 0, blank);
-	for (int i = 0; i < 4; i++) trail.corner[i].x -= 2;
-	trail.active = 1; trail.updated = stamp(100);
+static int
+colspan(int x, int y0, int y1)
+{
+	int lo = -1, hi = -1;
+	for (int y = y0; y < y1; y++) {
+		if (pixel(x, y) != 0xff112233) {
+			if (lo < 0) lo = y;
+			hi = y;
+		}
+	}
+	return lo < 0 ? 0 : (hi - lo + 1);
+}
+
+static void
+gradient_and_taper(void)
+{
+	int bw = borderpx, bh = borderpx;
+	#if ANYSIZE_PATCH
+	bw = win.hborderpx; bh = win.vborderpx;
+	#endif
+	int cy = bh + 5 * win.ch + win.ch / 2;
+
+	/* Head-to-tail alpha gradient and tail tapering on a horizontal jump. */
+	fresh();
+	cursortrailopacity = 0.8;
+	cursortraildecay[0] = 150;
+	cursortraildecay[1] = 300;
+	update(2, 5, 0, blank);
+	update(20, 5, 100, blank);
+	clearbuffer();
+	paint(100);
+	assert(trail.painted);
+	int r_tail = (pixel(bw + 4 * win.cw + win.cw / 2, cy) >> 16) & 255;
+	int r_mid  = (pixel(bw + 11 * win.cw + win.cw / 2, cy) >> 16) & 255;
+	int r_head = (pixel(bw + 19 * win.cw + win.cw / 2, cy) >> 16) & 255;
+	assert(r_tail > 0x11 && r_tail < r_mid && r_mid < r_head);
+	int span_tail = colspan(bw + 3 * win.cw + win.cw / 2, bh, bh + win.th);
+	int span_mid  = colspan(bw + 11 * win.cw + win.cw / 2, bh, bh + win.th);
+	int span_head = colspan(bw + 19 * win.cw + win.cw / 2, bh, bh + win.th);
+	assert(span_mid == span_head);
+	assert(span_tail > 0 && span_tail < span_mid);
+
+	/* Opacity 0 paints nothing. */
+	cursortrailopacity = 0.0;
+	clearbuffer();
+	paint(100);
+	for (int y = 0; y < win.h; y++)
+		for (int x = 0; x < win.w; x++)
+			assert(pixel(x, y) == 0xff112233);
+
+	/* Full opacity right beside block, beam, and underline cursors,
+	 * masking only the live cursor rectangle itself. */
+	fresh();
+	cursortrailopacity = 1.0;
+	update(4, 5, 0, blank);
+	update(10, 5, 100, blank);
 	trail.color.color.alpha = 0x2000;
 	clearbuffer(); paint(100);
-	assert(pixel(trail.target[0].x - 1, bh + 5 * win.ch + win.ch / 2) == red.pixel);
-	assert(pixel(trail.target[0].x + 1, bh + 5 * win.ch + win.ch / 2) == 0xff112233);
+	uint32_t headpx = pixel((int)trail.target[0].x - 1, cy);
+	assert((headpx >> 24) == 255 && ((headpx >> 16) & 255) >= 245 &&
+	       ((headpx >> 8) & 255) <= 2 && (headpx & 255) <= 2);
+	assert(pixel((int)trail.target[0].x + 1, cy) == 0xff112233);
 
-	/* A thin cursor masks its rectangle, allowing a tail to cross other
-	 * pixels of the same cell. Test both beam and underline. */
-	fresh(); win.cursor = 6; update(10, 5, 0, blank);
-	for (int i = 0; i < 4; i++)
-		trail.corner[i].x = trail.target[0].x + ((i == 1 || i == 2) ? win.cw / 2 : -win.cw / 2);
-	trail.active = 1; trail.updated = stamp(100);
+	/* Beam cursor: only thin bar rect is masked out. */
+	fresh(); win.cursor = 6; cursortrailopacity = 1.0;
+	update(4, 5, 0, blank);
+	update(16, 5, 100, blank);
+	update(6, 5, 100, blank);
 	clearbuffer(); paint(100);
-	assert(pixel(bw + 10 * win.cw + cursorthickness + 1, bh + 5 * win.ch + win.ch / 2) == red.pixel);
-	assert(pixel(bw + 10 * win.cw, bh + 5 * win.ch + win.ch / 2) == 0xff112233);
+	assert(pixel(bw + 6 * win.cw + cursorthickness + 1, cy) != 0xff112233);
+	assert(pixel(bw + 6 * win.cw, cy) == 0xff112233);
 
-	fresh(); win.cursor = 4; update(10, 5, 0, blank);
-	trail.corner[0].y -= win.ch / 2; trail.corner[1].y -= win.ch / 2;
-	trail.active = 1; trail.updated = stamp(100);
+	/* Underline cursor: only thin bottom rect is masked out. */
+	fresh(); win.cursor = 4; cursortrailopacity = 1.0;
+	update(10, 2, 0, blank);
+	update(10, 8, 100, blank);
+	update(10, 4, 100, blank);
 	clearbuffer(); paint(100);
-	assert(pixel(bw + 10 * win.cw + win.cw / 2, trail.target[0].y - 2) == red.pixel);
-	assert(pixel(bw + 10 * win.cw + win.cw / 2, trail.target[0].y) == 0xff112233);
+	int cx = bw + 10 * win.cw + win.cw / 2;
+	assert(pixel(cx, (int)trail.target[0].y - 2) != 0xff112233);
+	assert(pixel(cx, (int)trail.target[0].y) == 0xff112233);
+}
 
-	/* Reversed/folded corners form a continuous envelope without holes. */
-	fresh(); update(20, 5, 0, blank);
-	double x = bw + 4 * win.cw, y = bh + 3 * win.ch, size = 3 * win.cw;
-	trail.corner[0] = (TrailPoint){x, y};
-	trail.corner[1] = (TrailPoint){x + size, y + size};
-	trail.corner[2] = (TrailPoint){x + size, y};
-	trail.corner[3] = (TrailPoint){x, y + size};
-	trail.active = 1; trail.updated = stamp(100);
-	clearbuffer(); paint(100);
-	assert(pixel(x + 2 * size / 3, y + 3 * size / 4) == red.pixel);
-	assert(pixel(x + size / 5, y + size / 10) == red.pixel);
+static void
+diagonal_corners(void)
+{
+	int bw = borderpx, bh = borderpx;
+	#if ANYSIZE_PATCH
+	bw = win.hborderpx; bh = win.vborderpx;
+	#endif
+	fresh();
+	cursortrailopacity = 0.85;
+	update(2, 2, 0, blank);
+	update(14, 6, 100, blank);
+	clearbuffer();
+	paint(100);
+	assert(trail.painted);
+	int x0 = (int)trail.target[0].x;
+	int y0 = (int)trail.target[0].y;
+	int w = (int)(trail.target[2].x - trail.target[0].x);
+	int h = (int)(trail.target[2].y - trail.target[0].y);
+	/* Pixels immediately outside incoming/silhouette corners (TL, BL, TR)
+	 * must be wrapped by the ribbon on a down-right diagonal jump. */
+	assert(pixel(x0 - 1, y0 - 1) != 0xff112233);
+	assert(pixel(x0 - 1, y0 + h - 1) != 0xff112233);
+	assert(pixel(x0 + w - 2, y0 - 1) != 0xff112233);
+	/* Live cursor interior stays untouched. */
+	assert(pixel(x0 + w / 2, y0 + h / 2) == 0xff112233);
+	assert(bw >= 0 && bh >= 0);
 }
 
 static void
@@ -657,10 +689,8 @@ main(void)
 	buffers[2].width = win.w; buffers[2].height = win.h; buffers[2].busy = 1;
 	fresh(); assert(xstartdraw());
 	timing(); contexts(); screenentry(); restyles(); shapes();
-	pixelsandcleanup(); quadpixels(); restoration();
-	#ifdef CURSORTRAIL_KITTY_REFERENCE
-	kittyreference();
-	#endif
+	pixelsandcleanup(); lturn_ribbon(); coalescing(); reversal();
+	gradient_and_taper(); diagonal_corners(); restoration();
 	for (int i = 0; i < 2; i++) {
 		vec_destroy(buffers[i].cr);
 		pixman_image_unref(buffers[i].pix);
@@ -673,9 +703,9 @@ main(void)
 	xunloadfonts(); free(dc.col);
 	fcft_fini();
 	FcFini();
-	puts("PASS: exponential chase/retarget, quad/opacity, styles/contexts, TUI screen entry, "
-	     "mode-switch retarget, pixels/clipping/damage, text/ligature restoration, "
-	     "buffer rotation/shortage, idle");
+	puts("PASS: segmented ribbon, l-turn/no-hull, coalescing/cap, reversal opacity, "
+	     "gradient/taper, styles/contexts, TUI screen entry, mode-switch retarget, "
+	     "pixels/clipping/damage, text/ligature restoration, buffer rotation/shortage, idle");
 	return 0;
 }
 #else

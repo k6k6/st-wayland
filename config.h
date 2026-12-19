@@ -123,14 +123,14 @@ static unsigned int blinktimeout = 800;
 static unsigned int cursorthickness = 2;
 
 #if CURSOR_TRAIL_PATCH
-/* Kitty-style trail: 0 disables; otherwise minimum cursor dwell in ms. */
+/* Segmented ribbon trail: 0 disables; otherwise minimum cursor dwell in ms. */
 static unsigned int cursortrail = 1;
-/* Fastest/slowest corner decay in ms (positive, slow >= fast). */
+/* Decay in ms (positive, slow >= fast): slow retracts tail; slow/fast shapes gradient. */
 static double cursortraildecay[2] = {150, 300};
 /* Minimum horizontal OR vertical move in cells; 1 includes ordinary typing. */
 static int cursortrailthreshold = 3;
-/* Trail opacity (0.0 transparent, 1.0 opaque); live cursor is unchanged. */
-static double cursortrailopacity = 0.65;
+/* Peak trail opacity at head (0.0 transparent, 1.0 opaque); live cursor is unchanged. */
+static double cursortrailopacity = 0.85;
 #endif
 
 #if HIDECURSOR_PATCH
