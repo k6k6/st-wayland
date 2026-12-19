@@ -20,12 +20,6 @@ reference_write(const char *buf, int buflen, int show_ctrl)
 	twrite_aborted = 0;
 	#endif
 	for (n = 0; n < buflen; n += charsize) {
-		#if SIXEL_PATCH
-		if (IS_SET(MODE_SIXEL) && sixel_st.state != PS_ESC) {
-			charsize = sixel_parser_parse(&sixel_st, (const unsigned char *)buf + n, buflen - n);
-			continue;
-		}
-		#endif
 		if (IS_SET(MODE_UTF8)) {
 			charsize = utf8decode(buf + n, &u, buflen - n);
 			if (!charsize) break;
@@ -168,10 +162,13 @@ static void state(int step)
 	}
 	thistcompact();
 	#endif
-	#if SIXEL_PATCH
-	for (ImageList *im = term.images; im; im = im->next) {
-		hash(im->x); hash(im->y); hash(im->width); hash(im->height);
-		for (size_t i = 0; i < (size_t)im->width * im->height * 4; i++) hash(im->pixels[i]);
+	#if KITTY_GRAPHICS_PATCH
+	if (term.kgr) {
+		for (KittyPlacement *p = term.kgr->placements; p; p = p->next) {
+			hash(p->x); hash(p->y); hash(p->eff_cols); hash(p->eff_rows);
+			hash(p->img->width); hash(p->img->height);
+			for (size_t i = 0; i < p->img->bytes; i++) hash(p->img->pixels[i]);
+		}
 	}
 	#endif
 	char *text = getsel();
@@ -272,8 +269,9 @@ static void differential(void)
 		"\033[?7lABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\033[?7h",
 		"\033[3b\033[0m", "\033[1\030cancel\033[2\032cancel",
 		"bad utf8: \xc0\xaf \xed\xa0\x80 \xf4\x90\x80\x80 end",
-		#if SIXEL_PATCH
-		"\033P0;1q\"1;1;4;6#1;2;100;0;0!4~\033\\text",
+		#if KITTY_GRAPHICS_PATCH
+		"\033_Ga=T,f=24,s=2,v=2,q=2;////////////////\033\\text",
+		"\033[38;5;1m\xf4\x8e\xbb\xae\xcc\x85\xcc\x8d\033[m",
 		#endif
 	};
 	/* A one-column grid exercises the zero-length fast-run fallback. Keep

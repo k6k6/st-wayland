@@ -15,9 +15,9 @@ kscrolldown(const Arg* a)
 		tfulldirt();
 	}
 
-	#if SIXEL_PATCH
-	scroll_images(-1*n);
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	kgr_scroll(-1*n);
+	#endif // KITTY_GRAPHICS_PATCH
 
 	#if OPENURLONCLICK_PATCH
 	if (n > 0)
@@ -44,9 +44,9 @@ kscrollup(const Arg* a)
 		tfulldirt();
 	}
 
-	#if SIXEL_PATCH
-	scroll_images(n);
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	kgr_scroll(n);
+	#endif // KITTY_GRAPHICS_PATCH
 
 	#if OPENURLONCLICK_PATCH
 	if (n > 0)

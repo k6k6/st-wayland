@@ -22,9 +22,9 @@
 #include "st.h"
 #include "win.h"
 
-#if SIXEL_PATCH
-#include "sixel.h"
-#endif // SIXEL_PATCH
+#if KITTY_GRAPHICS_PATCH
+#include "kitty_graphics.h"
+#endif // KITTY_GRAPHICS_PATCH
 
 #if   defined(__linux)
  #include <pty.h>
@@ -62,11 +62,6 @@ enum term_mode {
 	MODE_ECHO         = 1 << 4,
 	MODE_PRINT        = 1 << 5,
 	MODE_UTF8         = 1 << 6,
-	#if SIXEL_PATCH
-	MODE_SIXEL        = 1 << 7,
-	MODE_SIXEL_CUR_RT = 1 << 8,
-	MODE_SIXEL_SDM    = 1 << 9
-	#endif // SIXEL_PATCH
 };
 
 #if REFLOW_PATCH
@@ -106,9 +101,6 @@ enum escape_state {
 	ESC_STR_END    = 16, /* a final string was encountered */
 	ESC_TEST       = 32, /* Enter in test mode */
 	ESC_UTF8       = 64,
-	#if SIXEL_PATCH
-	ESC_DCS        =128,
-	#endif // SIXEL_PATCH
 };
 
 typedef struct {
@@ -162,9 +154,6 @@ static void ttywriteraw(const char *, size_t);
 
 static void csidump(void);
 static void csihandle(void);
-#if SIXEL_PATCH
-static void dcshandle(void);
-#endif // SIXEL_PATCH
 #if UNDERCURL_PATCH
 static void readcolonargs(char **, int, int[][CAR_PER_ARG]);
 #endif // UNDERCURL_PATCH
@@ -189,9 +178,6 @@ static void tresetcursor(void);
 #if !REFLOW_PATCH
 static void tdeletechar(int);
 #endif // REFLOW_PATCH
-#if SIXEL_PATCH
-static void tdeleteimages(void);
-#endif // SIXEL_PATCH
 static void tdeleteline(int);
 static void tinsertblank(int);
 static void tinsertblankline(int);
@@ -216,9 +202,6 @@ static void tsetattr(const int *, int);
 static void tsetchar(Rune, const Glyph *, int, int);
 static void tsetdirt(int, int);
 static void tsetscroll(int, int);
-#if SIXEL_PATCH
-static inline void tsetsixelattr(Line line, int x1, int x2);
-#endif // SIXEL_PATCH
 static void tswapscreen(void);
 static void tsetmode(int, int, const int *, int);
 static int twrite(const char *, int, int);
@@ -262,9 +245,6 @@ static int cmdfd;
 static int csdfd;
 #endif // EXTERNALPIPEIN_PATCH
 static pid_t pid;
-#if SIXEL_PATCH
-sixel_state_t sixel_st;
-#endif // SIXEL_PATCH
 
 static const uchar utfbyte[UTF_SIZ + 1] = {0x80,    0, 0xC0, 0xE0, 0xF0};
 static const uchar utfmask[UTF_SIZ + 1] = {0xC0, 0x80, 0xE0, 0xF0, 0xF8};
@@ -717,7 +697,11 @@ getsel(void)
 			if (gp->mode & ATTR_WDUMMY)
 				continue;
 
+			#if KITTY_GRAPHICS_PATCH
+			ptr += utf8encode((gp->mode & ATTR_KITTY_PLACEHOLDER) ? KGR_PLACEHOLDER_CHAR : gp->u, ptr);
+			#else
 			ptr += utf8encode(gp->u, ptr);
+			#endif
 		}
 
 		/*
@@ -977,6 +961,12 @@ ttyread(void)
 }
 
 void
+ttyreply(const char *s, size_t n)
+{
+	ttywriteraw(s, n);
+}
+
+void
 ttywrite(const char *s, size_t n, int may_echo)
 {
 	const char *next;
@@ -1188,15 +1178,6 @@ tsetdirtattr(int attr)
 	}
 }
 
-#if SIXEL_PATCH
-void
-tsetsixelattr(Line line, int x1, int x2)
-{
-	for (; x1 <= x2; x1++)
-		line[x1].mode |= ATTR_SIXEL;
-}
-#endif // SIXEL_PATCH
-
 void
 tfulldirt(void)
 {
@@ -1321,9 +1302,9 @@ treset(void)
 		tclearregion(0, 0, term.col-1, term.row-1);
 		#endif // COLUMNS_PATCH
 		#endif // REFLOW_PATCH
-		#if SIXEL_PATCH
-		tdeleteimages();
-		#endif // SIXEL_PATCH
+		#if KITTY_GRAPHICS_PATCH
+		kgr_clear(term.kgr);
+		#endif // KITTY_GRAPHICS_PATCH
 		tswapscreen();
 	}
 	#if REFLOW_PATCH
@@ -1336,6 +1317,10 @@ void
 tnew(int col, int row)
 {
 	term = (Term){ .c = { .attr = { .fg = defaultfg, .bg = defaultbg } } };
+	#if KITTY_GRAPHICS_PATCH
+	term.kgr = kgr_create();
+	term.kgr_alt = kgr_create();
+	#endif // KITTY_GRAPHICS_PATCH
 	tresize(col, row);
 	treset();
 }
@@ -1346,16 +1331,16 @@ void
 tswapscreen(void)
 {
 	Line *tmp = term.line;
-	#if SIXEL_PATCH
-	ImageList *im = term.images;
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	KittyGraphics *kg = term.kgr;
+	#endif // KITTY_GRAPHICS_PATCH
 
 	term.line = term.alt;
 	term.alt = tmp;
-	#if SIXEL_PATCH
-	term.images = term.images_alt;
-	term.images_alt = im;
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	term.kgr = term.kgr_alt;
+	term.kgr_alt = kg;
+	#endif // KITTY_GRAPHICS_PATCH
 	term.mode ^= MODE_ALTSCREEN;
 	tfulldirt();
 }
@@ -1371,16 +1356,6 @@ tscrolldown(int orig, int n)
 
 	int i;
 	Line temp;
-	#if SIXEL_PATCH
-	int bot = term.bot;
-	#if SCROLLBACK_PATCH
-	int scr = IS_SET(MODE_ALTSCREEN) ? 0 : term.scr;
-	#else
-	int scr = 0;
-	#endif // SCROLLBACK_PATCH
-	int itop = orig + scr, ibot = bot + scr;
-	ImageList *im, *next;
-	#endif // SIXEL_PATCH
 
 	LIMIT(n, 0, term.bot-orig+1);
 
@@ -1397,17 +1372,13 @@ tscrolldown(int orig, int n)
 		term.line[i-n] = temp;
 	}
 
-	#if SIXEL_PATCH
-	/* move images, if they are inside the scrolling region */
-	for (im = term.images; im; im = next) {
-		next = im->next;
-		if (im->y >= itop && im->y <= ibot) {
-			im->y += n;
-			if (im->y > ibot)
-				delete_image(im);
-		}
-	}
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	#if SCROLLBACK_PATCH
+	kgr_scroll_region(orig, term.bot, -n, 0, IS_SET(MODE_ALTSCREEN) ? 0 : term.scr, 1);
+	#else
+	kgr_scroll_region(orig, term.bot, -n, 0, 0, 1);
+	#endif // SCROLLBACK_PATCH
+	#endif // KITTY_GRAPHICS_PATCH
 
 	#if SCROLLBACK_PATCH
 	if (term.scr == 0)
@@ -1432,16 +1403,13 @@ tscrollup(int orig, int n)
 
 	int i;
 	Line temp;
-	#if SIXEL_PATCH
-	int bot = term.bot;
+	#if KITTY_GRAPHICS_PATCH
 	#if SCROLLBACK_PATCH
-	int scr = IS_SET(MODE_ALTSCREEN) ? 0 : term.scr;
+	int kgr_scr = IS_SET(MODE_ALTSCREEN) ? 0 : term.scr;
 	#else
-	int scr = 0;
+	int kgr_scr = 0;
 	#endif // SCROLLBACK_PATCH
-	int itop = orig + scr, ibot = bot + scr;
-	ImageList *im, *next;
-	#endif // SIXEL_PATCH
+	#endif // KITTY_GRAPHICS_PATCH
 
 	LIMIT(n, 0, term.bot-orig+1);
 
@@ -1473,48 +1441,13 @@ tscrollup(int orig, int n)
 		term.line[i+n] = temp;
 	}
 
-	#if SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
 	#if SCROLLBACK_PATCH
-	if (IS_SET(MODE_ALTSCREEN) || !copyhist || orig != 0) {
-		/* move images, if they are inside the scrolling region */
-		for (im = term.images; im; im = next) {
-			next = im->next;
-			if (im->y >= itop && im->y <= ibot) {
-				im->y -= n;
-				if (im->y < itop)
-					delete_image(im);
-			}
-		}
-	} else {
-		/* move images, if they are inside the scrolling region or scrollback */
-		for (im = term.images; im; im = next) {
-			next = im->next;
-			im->y -= scr;
-			if (im->y < 0) {
-				im->y -= n;
-			} else if (im->y >= orig && im->y <= bot) {
-				im->y -= n;
-				if (im->y < orig)
-					im->y -= orig; // move to scrollback
-			}
-			if (im->y < -HISTSIZE)
-				delete_image(im);
-			else
-				im->y += term.scr;
-		}
-	}
+	kgr_scroll_region(orig, term.bot, n, copyhist && orig == 0, kgr_scr, 1);
 	#else
-	/* move images, if they are inside the scrolling region */
-	for (im = term.images; im; im = next) {
-		next = im->next;
-		if (im->y >= itop && im->y <= ibot) {
-			im->y -= n;
-			if (im->y < itop)
-				delete_image(im);
-		}
-	}
+	kgr_scroll_region(orig, term.bot, n, 0, kgr_scr, 1);
 	#endif // SCROLLBACK_PATCH
-	#endif // SIXEL_PATCH
+	#endif // KITTY_GRAPHICS_PATCH
 
 	#if SCROLLBACK_PATCH
 	if (term.scr == 0)
@@ -1802,18 +1735,19 @@ tinsertblankline(int n)
 		tscrolldown(term.c.y, n);
 }
 
-#if SIXEL_PATCH
+#if KITTY_GRAPHICS_PATCH
 void
-tdeleteimages(void)
+tkgr_advance_cursor(int cols, int rows)
 {
-	ImageList *im, *next;
-
-	for (im = term.images; im; im = next) {
-		next = im->next;
-		delete_image(im);
+	int i;
+	for (i = 1; i < rows; i++)
+		tnewline(0);
+	if (cols > 0) {
+		term.c.state &= ~CURSOR_WRAPNEXT;
+		tmoveto(MIN(term.c.x + cols, term.col - 1), term.c.y);
 	}
 }
-#endif // SIXEL_PATCH
+#endif // KITTY_GRAPHICS_PATCH
 
 void
 tdeleteline(int n)
@@ -2175,14 +2109,6 @@ tsetmode(int priv, int set, const int *args, int narg)
 				      and can be mistaken for other control
 				      codes. */
 				break;
-			#if SIXEL_PATCH
-			case 80: /* DECSDM -- Sixel Display Mode */
-				MODBIT(term.mode, set, MODE_SIXEL_SDM);
-				break;
-			case 8452: /* sixel scrolling leaves cursor to right of graphic */
-				MODBIT(term.mode, set, MODE_SIXEL_CUR_RT);
-				break;
-			#endif // SIXEL_PATCH
 			#if SYNC_PATCH
 			case 2026:
 				if (set) {
@@ -2229,10 +2155,6 @@ csihandle(void)
 {
 	char buffer[40];
 	int n = 0, len;
-	#if SIXEL_PATCH
-	ImageList *im, *next;
-	int pi, pa;
-	#endif // SIXEL_PATCH
 	#if REFLOW_PATCH
 	int x;
 	#endif // REFLOW_PATCH
@@ -2368,9 +2290,9 @@ csihandle(void)
 			#if REFLOW_PATCH
 			if (IS_SET(MODE_ALTSCREEN)) {
 				tclearregion(0, 0, term.col-1, term.row-1, 1);
-				#if SIXEL_PATCH
-				tdeleteimages();
-				#endif // SIXEL_PATCH
+				#if KITTY_GRAPHICS_PATCH
+				kgr_clear_visible(term.kgr);
+				#endif // KITTY_GRAPHICS_PATCH
 				break;
 			}
 			/* vte does this:
@@ -2378,10 +2300,9 @@ csihandle(void)
 			/* alacritty does this: */
 			for (n = term.row-1; n >= 0 && tlinelen(term.line[n]) == 0; n--)
 				;
-			#if SIXEL_PATCH
-			for (im = term.images; im; im = im->next)
-				n = MAX(im->y - term.scr, n);
-			#endif // SIXEL_PATCH
+			#if KITTY_GRAPHICS_PATCH
+			n = MAX(kgr_max_visible_row(), n);
+			#endif // KITTY_GRAPHICS_PATCH
 			if (n >= 0)
 				tscrollup(0, term.row-1, n+1, SCROLL_SAVEHIST);
 			tscrollup(0, term.row-1, term.row-n-1, SCROLL_NOSAVEHIST);
@@ -2413,9 +2334,9 @@ csihandle(void)
 			#endif // SCROLLBACK_PATCH
 
 			tclearregion(0, 0, maxcol-1, term.row-1);
-			#if SIXEL_PATCH
-			tdeleteimages();
-			#endif // SIXEL_PATCH
+			#if KITTY_GRAPHICS_PATCH
+			kgr_clear_visible(term.kgr);
+			#endif // KITTY_GRAPHICS_PATCH
 			#endif // REFLOW_PTCH
 			break;
 		case 3: /* scrollback */
@@ -2427,13 +2348,9 @@ csihandle(void)
 			term.scr = 0;
 			term.histi = 0;
 			term.histf = 0;
-			#if SIXEL_PATCH
-			for (im = term.images; im; im = next) {
-				next = im->next;
-				if (im->y < 0)
-					delete_image(im);
-			}
-			#endif // SIXEL_PATCH
+			#if KITTY_GRAPHICS_PATCH
+			kgr_clear_scrollback(term.kgr);
+			#endif // KITTY_GRAPHICS_PATCH
 			break;
 			#else // !REFLOW_PATCH
 			#if SCROLLBACK_PATCH
@@ -2448,21 +2365,11 @@ csihandle(void)
 				}
 			}
 			#endif // SCROLLBACK_PATCH
-			#if SIXEL_PATCH
-			for (im = term.images; im; im = next) {
-				next = im->next;
-				if (im->y < 0)
-					delete_image(im);
-			}
-			#endif // SIXEL_PATCH
+			#if KITTY_GRAPHICS_PATCH
+			kgr_clear_scrollback(term.kgr);
+			#endif // KITTY_GRAPHICS_PATCH
 			break;
 			#endif // REFLOW_PATCH
-		#if SIXEL_PATCH
-		case 6: /* sixels */
-			tdeleteimages();
-			tfulldirt();
-			break;
-		#endif // SIXEL_PATCH
 		default:
 			goto unknown;
 		}
@@ -2493,41 +2400,13 @@ csihandle(void)
 		}
 		#endif // REFLOW_PATCH
 		break;
-	case 'S': /* SU -- Scroll <n> line up ; XTSMGRAPHICS */
-		if (csiescseq.priv) {
-			#if SIXEL_PATCH
-			if (csiescseq.narg > 1) {
-				/* XTSMGRAPHICS */
-				pi = csiescseq.arg[0];
-				pa = csiescseq.arg[1];
-				if (pi == 1 && (pa == 1 || pa == 2 || pa == 4)) {
-					/* number of sixel color registers */
-					/* (read, reset and read the maximum value give the same response) */
-					n = snprintf(buffer, sizeof buffer, "\033[?1;0;%dS", DECSIXEL_PALETTE_MAX);
-					ttywrite(buffer, n, 1);
-					break;
-				} else if (pi == 2 && (pa == 1 || pa == 2 || pa == 4)) {
-					/* sixel graphics geometry (in pixels) */
-					/* (read, reset and read the maximum value give the same response) */
-					n = snprintf(buffer, sizeof buffer, "\033[?2;0;%d;%dS",
-					             MIN(term.col * win.cw, DECSIXEL_WIDTH_MAX),
-					             MIN(term.row * win.ch, DECSIXEL_HEIGHT_MAX));
-					ttywrite(buffer, n, 1);
-					break;
-				}
-				/* the number of color registers and sixel geometry can't be changed */
-				n = snprintf(buffer, sizeof buffer, "\033[?%d;3;0S", pi); /* failure */
-				ttywrite(buffer, n, 1);
-			}
-			#endif // SIXEL_PATCH
+	case 'S': /* SU -- Scroll <n> line up */
+		if (csiescseq.priv)
 			goto unknown;
-		}
 		DEFAULT(csiescseq.arg[0], 1);
 		#if REFLOW_PATCH
 		/* xterm, urxvt, alacritty save this in history */
 		tscrollup(term.top, term.bot, csiescseq.arg[0], SCROLL_SAVEHIST);
-		#elif SIXEL_PATCH && SCROLLBACK_PATCH
-		tscrollup(term.top, csiescseq.arg[0], 1);
 		#elif SCROLLBACK_PATCH
 		tscrollup(term.top, csiescseq.arg[0], 0);
 		#else
@@ -2594,35 +2473,21 @@ csihandle(void)
 			goto unknown;
 		}
 		break;
-	#if SYNC_PATCH || SIXEL_PATCH
+	#if SYNC_PATCH
 	case '$': /* DECRQM -- DEC Request Mode (private) */
 		if (csiescseq.mode[1] == 'p' && csiescseq.priv) {
 			switch (csiescseq.arg[0]) {
-			#if SIXEL_PATCH
-			case 80:
-				/* Sixel Display Mode  */
-				ttywrite(IS_SET(MODE_SIXEL_SDM) ? "\033[?80;1$y"
-				                                : "\033[?80;2$y", 9, 0);
-				break;
-			case 8452:
-				/* Sixel scrolling leaves cursor to right of graphic */
-				ttywrite(IS_SET(MODE_SIXEL_CUR_RT) ? "\033[?8452;1$y"
-				                                   : "\033[?8452;2$y", 11, 0);
-				break;
-			#endif // SIXEL_PATCH
-			#if SYNC_PATCH
 			case 2026:
 				/* https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036 */
 				ttywrite(su ? "\033[?2026;1$y" : "\033[?2026;2$y", 11, 0);
 				break;
-			#endif // SYNC_PATCH
 			default:
 				goto unknown;
 			}
 			break;
 		}
 		goto unknown;
-	#endif // SYNC_PATCH | SIXEL_PATCH
+	#endif // SYNC_PATCH
 	case 'r': /* DECSTBM -- Set Scrolling Region */
 		if (csiescseq.priv) {
 			goto unknown;
@@ -2636,26 +2501,23 @@ csihandle(void)
 	case 's': /* DECSC -- Save cursor position (ANSI.SYS) */
 		tcursor(CURSOR_SAVE);
 		break;
-	#if CSI_22_23_PATCH | SIXEL_PATCH
 	case 't': /* title stack operations ; XTWINOPS */
 		switch (csiescseq.arg[0]) {
-		#if SIXEL_PATCH
 		case 14: /* text area size in pixels */
 			if (csiescseq.narg > 1)
 				goto unknown;
 			n = snprintf(buffer, sizeof buffer, "\033[4;%d;%dt",
 			             term.row * win.ch, term.col * win.cw);
-			ttywrite(buffer, n, 1);
+			ttywrite(buffer, n, 0);
 			break;
 		case 16: /* character cell size in pixels */
 			n = snprintf(buffer, sizeof buffer, "\033[6;%d;%dt", win.ch, win.cw);
-			ttywrite(buffer, n, 1);
+			ttywrite(buffer, n, 0);
 			break;
 		case 18: /* size of the text area in characters */
 			n = snprintf(buffer, sizeof buffer, "\033[8;%d;%dt", term.row, term.col);
-			ttywrite(buffer, n, 1);
+			ttywrite(buffer, n, 0);
 			break;
-		#endif // SIXEL_PATCH
 		#if CSI_22_23_PATCH
 		case 22: /* pust current title on stack */
 			switch (csiescseq.arg[1]) {
@@ -2684,7 +2546,6 @@ csihandle(void)
 			goto unknown;
 		}
 		break;
-	#endif // CSI_22_23_PATCH | SIXEL_PATCH
 	case 'u': /* DECRC -- Restore cursor position (ANSI.SYS) */
 		if (csiescseq.priv) {
 			#if KITTY_KEYBOARD_PATCH
@@ -2779,19 +2640,16 @@ strhandle(void)
 		{ defaultbg, "background" },
 		{ defaultcs, "cursor" }
 	};
-	#if SIXEL_PATCH
-	ImageList *im, *newimages, *next, *tail = NULL;
-	int i, x1, y1, x2, y2, y, numimages;
-	int cx, cy;
-	Line line;
-	#if SCROLLBACK_PATCH || REFLOW_PATCH
-	int scr = IS_SET(MODE_ALTSCREEN) ? 0 : term.scr;
-	#else
-	int scr = 0;
-	#endif // SCROLLBACK_PATCH
-	#endif // SIXEL_PATCH
 
 	term.esc &= ~(ESC_STR_END|ESC_STR);
+	#if KITTY_GRAPHICS_PATCH
+	if (strescseq.type == '_') {
+		strescseq.buf[strescseq.len] = '\0';
+		if (strescseq.len >= 1 && strescseq.buf[0] == 'G')
+			kgr_handle_apc(strescseq.buf + 1, strescseq.len - 1);
+		return;
+	}
+	#endif // KITTY_GRAPHICS_PATCH
 	strparse();
 	par = (narg = strescseq.narg) ? atoi(strescseq.args[0]) : 0;
 
@@ -2923,113 +2781,14 @@ strhandle(void)
 		#endif // CSI_22_23_PATCH
 		return;
 	case 'P': /* DCS -- Device Control String */
-		#if SIXEL_PATCH
-		if (IS_SET(MODE_SIXEL)) {
-			term.mode &= ~MODE_SIXEL;
-			if (!sixel_st.image.data) {
-				sixel_parser_deinit(&sixel_st);
-				return;
-			}
-			cx = IS_SET(MODE_SIXEL_SDM) ? 0 : term.c.x;
-			cy = IS_SET(MODE_SIXEL_SDM) ? 0 : term.c.y;
-			if ((numimages = sixel_parser_finalize(&sixel_st, &newimages,
-					cx, cy + scr, win.cw, win.ch)) <= 0) {
-				sixel_parser_deinit(&sixel_st);
-				perror("sixel_parser_finalize() failed");
-				return;
-			}
-			sixel_parser_deinit(&sixel_st);
-			x1 = newimages->x;
-			y1 = newimages->y;
-			x2 = x1 + newimages->cols;
-			y2 = y1 + numimages;
-			/* Delete the old images that are covered by the new image(s). We also need
-			 * to check if they have already been deleted before adding the new ones. */
-			if (term.images) {
-				char transparent[numimages];
-				for (i = 0, im = newimages; im; im = im->next, i++) {
-					transparent[i] = im->transparent;
-				}
-				for (im = term.images; im; im = next) {
-					next = im->next;
-					if (im->y >= y1 && im->y < y2) {
-						y = im->y - scr;
-						if (y >= 0 && y < term.row && im->y < term.row && term.dirty[im->y]) {
-							line = term.line[y];
-							j = MIN(im->x + im->cols, term.col);
-							for (i = im->x; i < j; i++) {
-								if (line[i].mode & ATTR_SIXEL)
-									break;
-							}
-							if (i == j) {
-								delete_image(im);
-								continue;
-							}
-						}
-						if (im->x >= x1 && im->x + im->cols <= x2 && !transparent[im->y - y1]) {
-							delete_image(im);
-							continue;
-						}
-					}
-					tail = im;
-				}
-			}
-			if (tail) {
-				tail->next = newimages;
-				newimages->prev = tail;
-			} else {
-				term.images = newimages;
-			}
-			#if COLUMNS_PATCH && !REFLOW_PATCH
-			x2 = MIN(x2, term.maxcol) - 1;
-			#else
-			x2 = MIN(x2, term.col) - 1;
-			#endif // COLUMNS_PATCH
-			if (IS_SET(MODE_SIXEL_SDM)) {
-				/* Sixel display mode: put the sixel in the upper left corner of
-				 * the screen, disable scrolling (the sixel will be truncated if
-				 * it is too long) and do not change the cursor position. */
-				for (i = 0, im = newimages; im; im = next, i++) {
-					next = im->next;
-					if (i >= term.row) {
-						delete_image(im);
-						continue;
-					}
-					im->y = i + scr;
-					tsetsixelattr(term.line[i], x1, x2);
-					term.dirty[MIN(im->y, term.row-1)] = 1;
-				}
-			} else {
-				for (i = 0, im = newimages; im; im = next, i++) {
-					next = im->next;
-					#if SCROLLBACK_PATCH || REFLOW_PATCH
-					scr = IS_SET(MODE_ALTSCREEN) ? 0 : term.scr;
-					#endif // SCROLLBACK_PATCH
-					im->y = term.c.y + scr;
-					tsetsixelattr(term.line[term.c.y], x1, x2);
-					term.dirty[MIN(im->y, term.row-1)] = 1;
-					if (i < numimages-1) {
-						im->next = NULL;
-						tnewline(0);
-						im->next = next;
-					}
-				}
-				/* if mode 8452 is set, sixel scrolling leaves cursor to right of graphic */
-				if (IS_SET(MODE_SIXEL_CUR_RT))
-					term.c.x = MIN(term.c.x + newimages->cols, term.col-1);
-			}
-		}
-		#endif // SIXEL_PATCH
 		#if SYNC_PATCH
 		/* https://gitlab.com/gnachman/iterm2/-/wikis/synchronized-updates-spec */
 		if (strstr(strescseq.buf, "=1s") == strescseq.buf)
 			tsync_begin();  /* BSU */
 		else if (strstr(strescseq.buf, "=2s") == strescseq.buf)
 			tsync_end();  /* ESU */
-		#endif // SYNC_PATCH
-		#if SIXEL_PATCH || SYNC_PATCH
 		return;
-		#endif // SIXEL_PATCH | SYNC_PATCH
+		#endif // SYNC_PATCH
 	case '_': /* APC -- Application Program Command */
 	case '^': /* PM -- Privacy Message */
 		return;
@@ -3166,8 +2925,13 @@ tdumpline(int n)
 	bp = &term.line[n][0];
 	end = &bp[MIN(tlinelen(n), term.col) - 1];
 	if (bp != end || bp->u != ' ') {
-		for ( ; bp <= end; ++bp)
+		for ( ; bp <= end; ++bp) {
+			#if KITTY_GRAPHICS_PATCH
+			tprinter(buf, utf8encode((bp->mode & ATTR_KITTY_PLACEHOLDER) ? KGR_PLACEHOLDER_CHAR : bp->u, buf));
+			#else
 			tprinter(buf, utf8encode(bp->u, buf));
+			#endif
+		}
 	}
 	tprinter("\n", 1);
 }
@@ -3238,16 +3002,9 @@ tdectest(char c)
 void
 tstrsequence(uchar c)
 {
-	#if SIXEL_PATCH
-	strreset();
-	#endif // SIXEL_PATCH
-
 	switch (c) {
 	case 0x90:   /* DCS -- Device Control String */
 		c = 'P';
-		#if SIXEL_PATCH
-		term.esc |= ESC_DCS;
-		#endif // SIXEL_PATCH
 		break;
 	case 0x9f:   /* APC -- Application Program Command */
 		c = '_';
@@ -3259,9 +3016,7 @@ tstrsequence(uchar c)
 		c = ']';
 		break;
 	}
-	#if !SIXEL_PATCH
 	strreset();
-	#endif // SIXEL_PATCH
 	strescseq.type = c;
 	term.esc |= ESC_STR;
 }
@@ -3364,52 +3119,6 @@ tcontrolcode(uchar ascii)
 	term.esc &= ~(ESC_STR_END|ESC_STR);
 }
 
-#if SIXEL_PATCH
-void
-dcshandle(void)
-{
-	sixel_color_t bgcolor;
-	int transparent;
-	unsigned char r, g, b, a = 255;
-
-	switch (csiescseq.mode[0]) {
-	default:
-	unknown:
-		fprintf(stderr, "erresc: unknown csi ");
-		csidump();
-		/* die(""); */
-		break;
-	#if SYNC_PATCH
-	case '=':
-		/* https://gitlab.com/gnachman/iterm2/-/wikis/synchronized-updates-spec */
-		if (csiescseq.buf[2] == 's' && csiescseq.buf[1] == '1')
-			tsync_begin();  /* BSU */
-		else if (csiescseq.buf[2] == 's' && csiescseq.buf[1] == '2')
-			tsync_end();  /* ESU */
-		else
-			goto unknown;
-		break;
-	#endif // SYNC_PATCH
-	case 'q': /* DECSIXEL */
-		transparent = (csiescseq.narg >= 2 && csiescseq.arg[1] == 1);
-		if (IS_TRUECOL(term.c.attr.bg)) {
-			r = term.c.attr.bg >> 16 & 255;
-			g = term.c.attr.bg >> 8 & 255;
-			b = term.c.attr.bg >> 0 & 255;
-		} else {
-			xgetcolor(term.c.attr.bg, &r, &g, &b);
-			if (term.c.attr.bg == defaultbg)
-				a = dc.col[defaultbg].pixel >> 24 & 255;
-		}
-		bgcolor = (uint32_t)a << 24 | (uint32_t)r << 16 | (uint32_t)g << 8 | b;
-		if (sixel_parser_init(&sixel_st, transparent, 0xff000000u, bgcolor, 1, win.cw, win.ch) != 0)
-			perror("sixel_parser_init() failed");
-		term.mode |= MODE_SIXEL;
-		break;
-	}
-}
-#endif // SIXEL_PATCH
-
 /*
  * returns 1 when the sequence is finished and it hasn't to read
  * more characters for this sequence, otherwise 0
@@ -3428,9 +3137,6 @@ eschandle(uchar ascii)
 		term.esc |= ESC_UTF8;
 		return 0;
 	case 'P': /* DCS -- Device Control String */
-		#if SIXEL_PATCH
-		term.esc |= ESC_DCS;
-		#endif // SIXEL_PATCH
 	case '_': /* APC -- Application Program Command */
 	case '^': /* PM -- Privacy Message */
 	case ']': /* OSC -- Operating System Command */
@@ -3558,7 +3264,16 @@ tputglyph(Rune u, int width)
 		gp = &term.line[term.c.y][term.c.x];
 	}
 
+	#if KITTY_GRAPHICS_PATCH
+	if (u == KGR_PLACEHOLDER_CHAR) {
+		tsetchar(KPH_PACK(0, 0, 0, 0), &term.c.attr, term.c.x, term.c.y);
+		gp->mode |= ATTR_KITTY_PLACEHOLDER;
+	} else {
+		tsetchar(u, &term.c.attr, term.c.x, term.c.y);
+	}
+	#else
 	tsetchar(u, &term.c.attr, term.c.x, term.c.y);
+	#endif // KITTY_GRAPHICS_PATCH
 	#if OSC133_PATCH
 	term.c.attr.mode &= ~ATTR_FTCS_PROMPT;
 	#endif // OSC133_PATCH
@@ -3651,21 +3366,12 @@ tputc(Rune u)
 	 * character.
 	 */
 	if (term.esc & ESC_STR) {
-		if (u == '\a' || u == 030 || u == 032 || u == 033 ||
+		if ((u == '\a' && strescseq.type != '_') || u == 030 || u == 032 || u == 033 ||
 		   (!IS_SET(MODE_UTF8) && ISCONTROLC1(u))) {
-			#if SIXEL_PATCH
-			term.esc &= ~(ESC_START|ESC_STR|ESC_DCS);
-			#else
 			term.esc &= ~(ESC_START|ESC_STR);
-			#endif // SIXEL_PATCH
 			term.esc |= ESC_STR_END;
 			goto check_control_code;
 		}
-
-		#if SIXEL_PATCH
-		if (term.esc & ESC_DCS)
-			goto check_control_code;
-		#endif // SIXEL_PATCH
 
 		if (strescseq.len+len >= strescseq.siz) {
 			/*
@@ -3720,22 +3426,6 @@ check_control_code:
 				csihandle();
 			}
 			return;
-		#if SIXEL_PATCH
-		} else if (term.esc & ESC_DCS) {
-			/* Skip if DCS escape sequence buffer is full */
-			if (csiescseq.len >= sizeof(csiescseq.buf) - 1) {
-				return;
-			}
-
-			csiescseq.buf[csiescseq.len++] = u;
-			if (BETWEEN(u, 0x40, 0x7E)
-					|| csiescseq.len >= \
-					sizeof(csiescseq.buf)-1) {
-				csiparse();
-				dcshandle();
-			}
-			return;
-		#endif // SIXEL_PATCH
 		} else if (term.esc & ESC_UTF8) {
 			tdefutf8(u);
 		} else if (term.esc & ESC_ALTCHARSET) {
@@ -3755,6 +3445,33 @@ check_control_code:
 		return;
 	}
 
+	#if KITTY_GRAPHICS_PATCH
+	if (!control && width == 0) {
+		int d = kgr_diacritic_to_num(u);
+		if (d > 0) {
+			int px = (term.c.state & CURSOR_WRAPNEXT) ? term.c.x : term.c.x - 1;
+			if (px >= 0 && px < term.col &&
+			    (term.line[term.c.y][px].mode & ATTR_KITTY_PLACEHOLDER)) {
+				Glyph *pg = &term.line[term.c.y][px];
+				uint32_t pr = KPH_ROW(pg->u);
+				uint32_t pc = KPH_COL(pg->u);
+				uint32_t pm = KPH_MSB(pg->u);
+				uint32_t nd = KPH_NDIAC(pg->u);
+				if (nd == 0) {
+					pg->u = KPH_PACK(d, pc, pm, 1);
+					tdirtcols(term.c.y, px, px + 1);
+				} else if (nd == 1) {
+					pg->u = KPH_PACK(pr, d, pm, 2);
+					tdirtcols(term.c.y, px, px + 1);
+				} else if (nd == 2) {
+					pg->u = KPH_PACK(pr, pc, d, 3);
+					tdirtcols(term.c.y, px, px + 1);
+				}
+				return;
+			}
+		}
+	}
+	#endif // KITTY_GRAPHICS_PATCH
 	tputglyph(u, width);
 }
 
@@ -3771,12 +3488,32 @@ twrite(const char *buf, int buflen, int show_ctrl)
 	#endif // SYNC_PATCH
 
 	for (n = 0; n < buflen; n += charsize) {
-		#if SIXEL_PATCH
-		if (IS_SET(MODE_SIXEL) && sixel_st.state != PS_ESC) {
-			charsize = sixel_parser_parse(&sixel_st, (const unsigned char*)buf + n, buflen - n);
-			continue;
+		#if KITTY_GRAPHICS_PATCH
+		if ((term.esc & ESC_STR) && strescseq.type == '_' && !show_ctrl && !IS_SET(MODE_PRINT)) {
+			size_t max_apc = MAX(kitty_graphics_max_bytes, 64u * 1024u * 1024u) * 2u;
+			int k = n;
+			while (k < buflen && BETWEEN((uchar)buf[k], 0x20, 0x7e))
+				k++;
+			if (k > n) {
+				size_t chunk = (size_t)(k - n);
+				if (strescseq.len < max_apc) {
+					size_t copy = MIN(chunk, max_apc - strescseq.len);
+					while (strescseq.len + copy >= strescseq.siz) {
+						if (strescseq.siz > (SIZE_MAX - UTF_SIZ) / 2)
+							break;
+						strescseq.siz *= 2;
+						strescseq.buf = xrealloc(strescseq.buf, strescseq.siz);
+					}
+					if (strescseq.len + copy < strescseq.siz) {
+						memcpy(&strescseq.buf[strescseq.len], buf + n, copy);
+						strescseq.len += copy;
+					}
+				}
+				charsize = (int)chunk;
+				continue;
+			}
 		}
-		#endif // SIXEL_PATCH
+		#endif // KITTY_GRAPHICS_PATCH
 		u = (uchar)buf[n];
 		charsize = 1;
 		/* ASCII is already decoded in both UTF-8 and single-byte modes. */
@@ -3835,11 +3572,6 @@ tresize(int col, int row)
 	int mincol = MIN(col, term.col);
 	#endif // COLUMNS_PATCH
 	int *bp;
-	#if SIXEL_PATCH
-	int x2;
-	Line line;
-	ImageList *im, *next;
-	#endif // SIXEL_PATCH
 
 	#if KEYBOARDSELECT_PATCH
 	if ( row < term.row  || col < term.col )
@@ -3945,39 +3677,12 @@ tresize(int col, int row)
 		tcursor(CURSOR_LOAD);
 	}
 
-	#if SIXEL_PATCH
-	/* expand images into new text cells */
+	#if KITTY_GRAPHICS_PATCH
 	for (i = 0; i < 2; i++) {
-		for (im = term.images; im; im = next) {
-			next = im->next;
-			#if SCROLLBACK_PATCH
-			if (IS_SET(MODE_ALTSCREEN)) {
-				if (im->y < 0 || im->y >= term.row) {
-					delete_image(im);
-					continue;
-				}
-				line = term.line[im->y];
-			} else {
-				if (im->y - term.scr < -HISTSIZE || im->y - term.scr >= term.row) {
-					delete_image(im);
-					continue;
-				}
-				line = TLINE(im->y);
-			}
-			#else
-			if (im->y < 0 || im->y >= term.row) {
-				delete_image(im);
-				continue;
-			}
-			line = term.line[im->y];
-			#endif // SCROLLBACK_PATCH
-			x2 = MIN(im->x + im->cols, col) - 1;
-			if (mincol < col && x2 >= mincol && im->x < col)
-				tsetsixelattr(line, MAX(im->x, mincol), x2);
-		}
+		kgr_resize_alt(col, row);
 		tswapscreen();
 	}
-	#endif // SIXEL_PATCH
+	#endif // KITTY_GRAPHICS_PATCH
 }
 #endif // REFLOW_PATCH
 
@@ -4019,6 +3724,10 @@ draw(void)
 	if (!xstartdraw())
 		return;
 
+	#if KITTY_GRAPHICS_PATCH
+	kgr_mark_translucent_dirty();
+	#endif // KITTY_GRAPHICS_PATCH
+
 	/* adjust cursor position */
 	LIMIT(term.ocx, 0, term.col-1);
 	LIMIT(term.ocy, 0, term.row-1);
@@ -4027,7 +3736,50 @@ draw(void)
 	if (term.line[term.c.y][cx].mode & ATTR_WDUMMY)
 		cx--;
 
+	#if KITTY_GRAPHICS_PATCH
+	{
+		int layers = kgr_layer_mask();
+		if (layers & (KGR_LAYER_BELOW_BG | KGR_LAYER_BELOW_TEXT)) {
+			kgr_mark_layer_dirty(KGR_LAYER_BELOW_BG | KGR_LAYER_BELOW_TEXT);
+			for (int y = 0; y < term.row; y++) {
+				if (!term.dirty[y])
+					continue;
+				#if SCROLLBACK_PATCH || REFLOW_PATCH
+				xdrawline_pass(TLINE(y), 0, y, term.col, PASS_BG_DEFAULT);
+				#else
+				xdrawline_pass(term.line[y], 0, y, term.col, PASS_BG_DEFAULT);
+				#endif
+			}
+			if (layers & KGR_LAYER_BELOW_BG)
+				xdrawkittyimages(KGR_LAYER_BELOW_BG);
+			for (int y = 0; y < term.row; y++) {
+				if (!term.dirty[y])
+					continue;
+				#if SCROLLBACK_PATCH || REFLOW_PATCH
+				xdrawline_pass(TLINE(y), 0, y, term.col, PASS_BG_NONDEFAULT);
+				#else
+				xdrawline_pass(term.line[y], 0, y, term.col, PASS_BG_NONDEFAULT);
+				#endif
+			}
+			if (layers & KGR_LAYER_BELOW_TEXT)
+				xdrawkittyimages(KGR_LAYER_BELOW_TEXT);
+			for (int y = 0; y < term.row; y++) {
+				if (!term.dirty[y])
+					continue;
+				#if SCROLLBACK_PATCH || REFLOW_PATCH
+				xdrawline_pass(TLINE(y), 0, y, term.col, PASS_FG);
+				#else
+				xdrawline_pass(term.line[y], 0, y, term.col, PASS_FG);
+				#endif
+				term.dirty[y] = 0;
+			}
+		} else {
+			drawregion(0, 0, term.col, term.row);
+		}
+	}
+	#else
 	drawregion(0, 0, term.col, term.row);
+	#endif // KITTY_GRAPHICS_PATCH
 
 	#if KEYBOARDSELECT_PATCH && REFLOW_PATCH
 	if (!kbds_drawcursor())

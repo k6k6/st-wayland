@@ -11,7 +11,7 @@ mkdir "$work/tools"
 cp "$root/tools/fullscreen_alpha_test.c" "$work/tools/"
 cd "$work"
 cp patches.h patches.test-base.h
-packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1'
+packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1 zlib libpng'
 cflags=${CFLAGS:--O1 -g}
 ldflags=${LDFLAGS:-}
 for variant in alpha focus selection focus-selection gradient focus-selection-gradient disabled; do
@@ -44,7 +44,7 @@ PY
 	# Exclude wl.o: the test includes the real wl.c with its main renamed.
 	${CC:-cc} $cflags -DVERSION=\"test\" -Iprotocols \
 		$(pkg-config --cflags $packages) tools/fullscreen_alpha_test.c \
-		st.o patch/vec.o sixel.o sixel_hls.o protocols/*.o \
+		st.o patch/vec.o kitty_graphics.o protocols/*.o \
 		$ldflags $(pkg-config --libs $packages) -lfcft -lm -lutil -lrt -o fullscreen-alpha-test
 	printf '%s: ' "$variant"
 	./fullscreen-alpha-test

@@ -14,7 +14,7 @@ cp patches.h patches.test-base.h
 cat >>st.c <<'C'
 void box_geometry_test_setchar(Rune u, const Glyph *g) { tsetchar(u, g, 0, 0); }
 C
-packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1'
+packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1 zlib libpng'
 test_cflags=${BOX_GEOMETRY_TEST_CFLAGS:--O1 -g}
 test_ldflags=${BOX_GEOMETRY_TEST_LDFLAGS:-}
 for variant in ligatures no-ligatures no-branch disabled; do
@@ -42,7 +42,7 @@ PY
 	fi
 	${CC:-cc} $test_cflags $test_ldflags -DVERSION=\"test\" -Iprotocols \
 		$(pkg-config --cflags $packages) tools/box_geometry_test.c \
-		st.o patch/vec.o sixel.o sixel_hls.o protocols/*.o \
+		st.o patch/vec.o kitty_graphics.o protocols/*.o \
 		$(pkg-config --libs $packages) -lfcft -lm -lutil -lrt -o box-geometry-test
 	printf '%s: ' "$variant"
 	./box-geometry-test

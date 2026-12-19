@@ -15,7 +15,7 @@ cp patches.h patches.test-base.h
 cat >>st.c <<'C'
 void powerline_test_setchar(Rune u, const Glyph *g) { tsetchar(u, g, 0, 0); }
 C
-packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1'
+packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1 zlib libpng'
 test_cflags=${POWERLINE_TEST_CFLAGS:--O1 -g}
 test_ldflags=${POWERLINE_TEST_LDFLAGS:-}
 for variant in ligatures no-ligatures disabled; do
@@ -41,7 +41,7 @@ PY
 	fi
 	${CC:-cc} $test_cflags $test_ldflags -DVERSION=\"test\" -Iprotocols \
 		$(pkg-config --cflags $packages) tools/powerline_test.c \
-		st.o patch/vec.o sixel.o sixel_hls.o protocols/*.o \
+		st.o patch/vec.o kitty_graphics.o protocols/*.o \
 		$(pkg-config --libs $packages) -lfcft -lm -lutil -lrt -o powerline-test
 	printf '%s: ' "$variant"
 	./powerline-test

@@ -54,6 +54,15 @@ int xstartdraw(void);
 void xximspot(int, int);
 void xclearwin(void);
 void wlsetpointer(int);
+#if KITTY_GRAPHICS_PATCH
+enum {
+	PASS_BG_DEFAULT    = 0,
+	PASS_BG_NONDEFAULT = 1,
+	PASS_FG            = 2,
+};
+void xdrawkittyimages(int layer);
+void xdrawline_pass(Line, int, int, int, int);
+#endif // KITTY_GRAPHICS_PATCH
 #if REFLOW_PATCH && KEYBOARDSELECT_PATCH
 void xdrawglyph(Glyph, int, int);
 #endif // KEYBOARDSELECT_PATCH

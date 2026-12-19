@@ -1759,32 +1759,34 @@ static void scrolling(void)
 	scrollframe(0, 1);
 	feed("\033[%dS", ROWS); scrollframe(0, 1);
 
-	#if SIXEL_PATCH
-	/* Real parser input: opaque and transparent strips, partial erasure,
-	 * replacement before a frame, history, alt screen and buffer rotation. */
-	for (int transparent = 0; transparent <= 1; transparent++) {
-		char image[240];
-		int len = snprintf(image, sizeof image,
-			"\033P0;%dq\"1;1;%d;%d#1;2;100;0;0", transparent,
-			5 * win.cw, 3 * win.ch);
-		for (int y = 0; y < 3 * win.ch; y += 6)
-			len += snprintf(image + len, sizeof image - len,
-				"!%d%c-", 5 * win.cw, y % 12 ? 'C' : '~');
-		assert(len + 3 < (int)sizeof image);
-		strcpy(image + len, "\033\\");
-		feed("\033[r\033[?25l\033[2J\033[2;3H%s", image);
-		assert(term.images); scrollframe(0, 1);
-		feed("\033[2S"); scrollframe(1, 1);
+	#if KITTY_GRAPHICS_PATCH
+	/* Real parser input: opaque (f=24) and translucent (f=32) Kitty images,
+	 * replacement before a frame, history, scroll regions, alt screen,
+	 * CSI 2 J clearing, and buffer rotation. */
+	for (int trans = 0; trans <= 1; trans++) {
+		char seq[256];
+		if (!trans) {
+			/* 2x2 opaque RGB (12 bytes -> 16 base64 chars), 5x3 cells */
+			snprintf(seq, sizeof seq,
+				"\033_Ga=T,i=7,p=1,f=24,s=2,v=2,c=5,r=3,q=2;/wAA/wAA/wAA/wAA\033\\");
+		} else {
+			/* 2x2 translucent RGBA (16 bytes -> 24 base64 chars), 5x3 cells */
+			snprintf(seq, sizeof seq,
+				"\033_Ga=T,i=7,p=1,f=32,s=2,v=2,c=5,r=3,q=2;/wAAgP8AAID/AACA/wAAgA==\033\\");
+		}
+		feed("\033[r\033[?25l\033[2J\033[2;3H%s", seq);
+		assert(term.kgr && term.kgr->placements); scrollframe(0, 1);
+		feed("\033[2S"); scrollframe(0, 1);
 		feed("\033[T"); scrollframe(0, 1);
-		kscrollup(&(Arg){.i = 2}); scrollframe(1, 1);
+		kscrollup(&(Arg){.i = 2}); scrollframe(0, 1);
 		kscrolldown(&(Arg){.i = 2}); scrollframe(0, 1);
-		feed("\033[3;4HXX\033[3;3H%s", image); scrollframe(1, 1);
+		feed("\033[3;4HXX\033[3;3H%s", seq); scrollframe(0, 1);
 		feed("\033[2;7r\033[7;1H\n"); scrollframe(0, 1);
-		feed("\033[?1049h\033[2;3H%s", image); scrollframe(1, 1);
+		feed("\033[?1049h\033[2;3H%s", seq); scrollframe(0, 1);
 		feed("\033[S"); scrollframe(0, 1);
-		feed("\033[?1049l\033[r\033[2J\033[?25h"); scrollframe(1, 1);
-		for (ImageList *im = term.images; im; im = im->next)
-			assert(im->y < 0 || im->y >= term.row);
+		feed("\033[?1049l\033[r\033[2J\033[?25h"); scrollframe(0, 1);
+		for (KittyPlacement *p = term.kgr->placements; p; p = p->next)
+			assert(p->y < 0 || p->y >= term.row);
 	}
 	#endif
 

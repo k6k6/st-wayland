@@ -11,7 +11,7 @@ mkdir "$work/tools"
 cp "$root/tools/cursortrail_test.c" "$work/tools/"
 cd "$work"
 cp patches.h patches.test-base.h
-packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1'
+packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1 zlib libpng'
 # Optional exact reference: compile functions from the local kitty checkout.
 # Missing checkout skips only this comparison, never the renderer regressions.
 kitty_source=${KITTY_SOURCE:-"$root/../kitty"}
@@ -55,7 +55,7 @@ PY
 	fi
 	${CC:-cc} $cflags $reference_flags -DVERSION=\"test\" -Iprotocols \
 		$(pkg-config --cflags $packages) tools/cursortrail_test.c \
-		st.o patch/vec.o sixel.o sixel_hls.o protocols/*.o \
+		st.o patch/vec.o kitty_graphics.o protocols/*.o \
 		$ldflags $(pkg-config --libs $packages) -lfcft -lm -lutil -lrt -o cursortrail-test
 	printf '%s: ' "$variant"
 	./cursortrail-test

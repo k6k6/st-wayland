@@ -13,7 +13,7 @@ mkdir "$work/tools"
 cp "$root/tools/history_test.c" "$work/tools/"
 cd "$work"
 cp patches.h patches.test-base.h
-packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1'
+packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1 zlib libpng'
 cflags=${CFLAGS:--O1 -g}
 ldflags=${LDFLAGS:-}
 for config in enabled minimal; do
@@ -29,7 +29,7 @@ from pathlib import Path
 import re, sys
 config, mode = sys.argv[1:]
 s = Path('patches.test-base.h').read_text()
-for key in ('SIXEL_PATCH', 'UNDERCURL_PATCH', 'KEYBOARDSELECT_PATCH'):
+for key in ('KITTY_GRAPHICS_PATCH', 'UNDERCURL_PATCH', 'KEYBOARDSELECT_PATCH'):
     if config == 'minimal':
         s, n = re.subn(r'(#define ' + key + r')\s+\d+', r'\g<1> 0', s)
         assert n == 1
@@ -42,10 +42,10 @@ if mode == 'raw':
 Path('patch/reflow.c').write_text(s)
 PY
     touch wl.c
-    sixel_sources='sixel.c sixel_hls.c'
-    sixel_objects='sixel.o sixel_hls.o'
-    if [ "$config" = minimal ]; then sixel_sources=''; sixel_objects=''; fi
-    make -s -j2 CFLAGS="$cflags" LDFLAGS="$ldflags" SIXEL_C="$sixel_sources" >"build-$config-$mode.log" 2>&1 ||
+    kgr_sources='kitty_graphics.c'
+    kgr_objects='kitty_graphics.o'
+    if [ "$config" = minimal ]; then kgr_sources=''; kgr_objects=''; fi
+    make -s -j2 CFLAGS="$cflags" LDFLAGS="$ldflags" KITTY_GRAPHICS_C="$kgr_sources" >"build-$config-$mode.log" 2>&1 ||
       { cat "build-$config-$mode.log" >&2; exit 1; }
     ${CC:-cc} $cflags -Dmain=st_program_main -Iprotocols -DVERSION=\"test\" \
       $(pkg-config --cflags $packages) -c wl.c -o wl-test.o
@@ -55,7 +55,7 @@ PY
     if [ "$mode" = compact ]; then reflowcompact='-DHISTORY_REFLOW_COMPACT'; fi
     ${CC:-cc} $cflags -DHISTORY_COMPACT -DHISTORY_ALLOCATIONS $readview $reflowcompact -Iprotocols -DVERSION=\"test\" \
       $(pkg-config --cflags $packages) tools/history_test.c wl-test.o \
-      patch/vec.o $sixel_objects protocols/*.o $ldflags \
+      patch/vec.o $kgr_objects protocols/*.o $ldflags \
       $(pkg-config --libs $packages) -lfcft -lm -lutil -lrt -o history-test
     ./history-test >"$config-$mode.state" 2>"$config-$mode.err" ||
       { cat "$config-$mode.err" >&2; exit 1; }

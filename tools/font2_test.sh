@@ -6,6 +6,20 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/st-font2-test.XXXXXX")
 trap 'if [ "${FONT2_TEST_KEEP:-0}" = 1 ]; then echo "Test tree: $work"; else rm -rf "$work"; fi' EXIT HUP INT TERM
 
+# Isolate from user fontconfig aliases so DejaVu resolves deterministically.
+if [ -z "${FONTCONFIG_FILE:-}" ]; then
+	cat >"$work/fonts.conf" <<EOF
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <dir>/usr/share/fonts</dir>
+  <dir>/usr/local/share/fonts</dir>
+  <cachedir>$work/fc-cache</cachedir>
+</fontconfig>
+EOF
+	export FONTCONFIG_FILE="$work/fonts.conf"
+fi
+
 for family in 'DejaVu Sans' 'DejaVu Serif' 'DejaVu Sans Mono'; do
 	if [ "$(fc-match -f '%{family}' "$family")" != "$family" ]; then
 		echo "Required test font not found: $family" >&2
@@ -26,7 +40,7 @@ if [ -n "${FONT2_TEST_BASELINE:-}" ]; then
 fi
 cd "$work"
 cp patches.h patches.test-base.h
-packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1'
+packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1 zlib libpng'
 cflags="${CFLAGS:--O1 -g} -DFCFT_CACHE_MAXGLYPHS=512"
 ldflags=${LDFLAGS:-}
 
@@ -63,7 +77,7 @@ PY
 	# Deliberately exclude wl.o: the harness includes the real wl.c itself.
 	${CC:-cc} $cflags -DVERSION=\"test\" -Iprotocols \
 		$(pkg-config --cflags $packages) tools/font2_test.c \
-		st.o patch/vec.o sixel.o sixel_hls.o protocols/*.o \
+		st.o patch/vec.o kitty_graphics.o protocols/*.o \
 		$ldflags $(pkg-config --libs $packages) -lfcft -lm -lutil -lrt -o font2-test
 	printf '%s: ' "$variant"
 	./font2-test
@@ -75,7 +89,7 @@ PY
 			make -s -j2 CFLAGS="$cflags" LDFLAGS="$ldflags" >"build-$variant.log" 2>&1
 			${CC:-cc} $cflags -DVERSION=\"test\" -Iprotocols \
 				$(pkg-config --cflags $packages) tools/font2_test.c \
-				st.o patch/vec.o sixel.o sixel_hls.o protocols/*.o \
+				st.o patch/vec.o kitty_graphics.o protocols/*.o \
 				$ldflags $(pkg-config --libs $packages) -lfcft -lm -lutil -lrt -o font2-test
 			./font2-test --pixels >"pixels-$variant.bin"
 		)

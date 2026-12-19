@@ -23,7 +23,7 @@ PY
 fi
 cd "$work"
 cp patches.h patches.test-base.h
-packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1'
+packages='wayland-client wayland-cursor xkbcommon fontconfig freetype2 pixman-1 zlib libpng'
 cflags=${CFLAGS:--O2 -g}
 ldflags=${LDFLAGS:-}
 for variant in enabled no-reflow minimal sync; do
@@ -37,14 +37,14 @@ for key, value in [('REFLOW_PATCH', v != 'no-reflow'), ('SYNC_PATCH', v == 'sync
     s, n = re.subn(r'(#define ' + key + r')\s+\d+', lambda m: m[1] + ' ' + str(int(value)), s)
     assert n == 1
 if v == 'minimal':
-    for key in ('SIXEL_PATCH', 'UNDERCURL_PATCH', 'BOXDRAW_PATCH', 'KEYBOARDSELECT_PATCH'):
+    for key in ('KITTY_GRAPHICS_PATCH', 'UNDERCURL_PATCH', 'BOXDRAW_PATCH', 'KEYBOARDSELECT_PATCH'):
         s, n = re.subn(r'(#define ' + key + r')\s+\d+', lambda m: m[1] + ' 0', s)
         assert n == 1
 Path('patches.h').write_text(s)
 PY
-  sixel_sources='sixel.c sixel_hls.c'; sixel_objects='sixel.o sixel_hls.o'
-  if [ "$variant" = minimal ]; then sixel_sources=''; sixel_objects=''; fi
-  make -s -j2 CFLAGS="$cflags" LDFLAGS="$ldflags" SIXEL_C="$sixel_sources" >"build-$variant.log" 2>&1 ||
+  kgr_sources='kitty_graphics.c'; kgr_objects='kitty_graphics.o'
+  if [ "$variant" = minimal ]; then kgr_sources=''; kgr_objects=''; fi
+  make -s -j2 CFLAGS="$cflags" LDFLAGS="$ldflags" KITTY_GRAPHICS_C="$kgr_sources" >"build-$variant.log" 2>&1 ||
     { cat "build-$variant.log" >&2; exit 1; }
   ${CC:-cc} $cflags -Dmain=st_program_main -Iprotocols -DVERSION=\"test\" \
     $(pkg-config --cflags $packages) -c wl.c -o wl-test.o
@@ -58,7 +58,7 @@ PY
     esac
     ${CC:-cc} $cflags $define -Iprotocols -DVERSION=\"test\" \
       $(pkg-config --cflags $packages) tools/parser_fast_test.c wl-test.o \
-      patch/vec.o $sixel_objects protocols/*.o $ldflags \
+      patch/vec.o $kgr_objects protocols/*.o $ldflags \
       $(pkg-config --libs $packages) -lfcft -lm -lutil -lrt -o parser-$mode
     ./parser-$mode >"$variant-$mode.state" 2>"$variant-$mode.err" ||
       { cat "$variant-$mode.err" >&2; exit 1; }
@@ -69,7 +69,7 @@ PY
     cmp "$variant-baseline.state" "$variant-fast.state"
     cmp "$variant-baseline.err" "$variant-fast.err"
   fi
-  printf '%s: identical parser, cursor, selection, history, SIXEL and printer state\n' "$variant"
+  printf '%s: identical parser, cursor, selection, history, Kitty graphics and printer state\n' "$variant"
   if [ "${PARSER_TEST_BENCH:-0}" = 1 ] && [ "$variant" = enabled ]; then
     for mode in reference fast fast reference; do
       printf '%s: ' "$mode"

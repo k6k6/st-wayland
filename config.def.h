@@ -59,11 +59,12 @@ char *scroll = NULL;
 char *stty_args = "stty raw pass8 nl -echo -iexten -cstopb 38400";
 
 /* identification sequence returned in DA and DECID */
-#if SIXEL_PATCH
-char *vtiden = "\033[?62;4c"; /* VT200 family (62) with sixel (4) */
-#else
 char *vtiden = "\033[?6c";
-#endif
+
+#if KITTY_GRAPHICS_PATCH
+/* Maximum total decoded pixel storage for Kitty graphics images (bytes). */
+size_t kitty_graphics_max_bytes = 64 * 1024 * 1024;
+#endif // KITTY_GRAPHICS_PATCH
 
 /* Kerning / character bounding-box multipliers */
 static float cwscale = 1.0;

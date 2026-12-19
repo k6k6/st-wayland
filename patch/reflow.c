@@ -146,9 +146,9 @@ tloaddefscreen(int clear, int loadcursor)
 	if (alt) {
 		if (clear) {
 			tclearregion(0, 0, term.col-1, term.row-1, 1);
-			#if SIXEL_PATCH
-			tdeleteimages();
-			#endif // SIXEL_PATCH
+			#if KITTY_GRAPHICS_PATCH
+			kgr_clear_visible(term.kgr);
+			#endif // KITTY_GRAPHICS_PATCH
 		}
 		col = term.col, row = term.row;
 		tswapscreen();
@@ -174,9 +174,9 @@ tloadaltscreen(int clear, int savecursor)
 	}
 	if (clear) {
 		tclearregion(0, 0, term.col-1, term.row-1, 1);
-		#if SIXEL_PATCH
-		tdeleteimages();
-		#endif // SIXEL_PATCH
+		#if KITTY_GRAPHICS_PATCH
+		kgr_clear_visible(term.kgr);
+		#endif // KITTY_GRAPHICS_PATCH
 	}
 }
 
@@ -200,19 +200,6 @@ tclearglyph(Glyph *gp, int usecurattr)
 	gp->mode = ATTR_NULL;
 	gp->u = ' ';
 }
-
-#if SIXEL_PATCH
-void
-treflow_moveimages(int oldy, int newy)
-{
-	ImageList *im;
-
-	for (im = term.images; im; im = im->next) {
-		if (im->y == oldy)
-			im->reflow_y = newy;
-	}
-}
-#endif // SIXEL_PATCH
 
 /* Reflow keeps completed rows packed, including those which might eventually
  * become visible. Only one unfinished output row needs full-width storage. */
@@ -248,14 +235,11 @@ treflow(int col, int row)
 	int cy = -1; /* proxy for new y coordinate of cursor */
 	int buflen, nlines;
 	LineView *buf, view = {0};
-	Line bufline, line;
+	Line bufline;
 	Glyph blank = {0};
-	#if SIXEL_PATCH
-	ImageList *im, *next;
-
-	for (im = term.images; im; im = im->next)
-		im->reflow_y = INT_MIN; /* unset reflow_y */
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	kgr_reflow_begin();
+	#endif // KITTY_GRAPHICS_PATCH
 
 	/* y coordinate of cursor line end */
 	for (oce = term.c.y; oce < term.row - 1 &&
@@ -289,9 +273,9 @@ treflow(int col, int row)
 			if (len == 0 || !(tviewcell(view, len - 1)->mode & ATTR_WRAP)) {
 				for (j = nx; j < col; j++)
 					bufline[j] = blank;
-				#if SIXEL_PATCH
-				treflow_moveimages(oy+term.scr, ny);
-				#endif // SIXEL_PATCH
+				#if KITTY_GRAPHICS_PATCH
+				kgr_reflow_move(oy+term.scr, ny);
+				#endif // KITTY_GRAPHICS_PATCH
 				nx = 0;
 			} else if (nx > 0) {
 				bufline[nx - 1].mode &= ~ATTR_WRAP;
@@ -299,9 +283,9 @@ treflow(int col, int row)
 			ox = 0, oy++;
 		} else if (col - nx == len - ox) {
 			tviewcopy(&bufline[nx], view, ox, col - nx);
-			#if SIXEL_PATCH
-			treflow_moveimages(oy+term.scr, ny);
-			#endif // SIXEL_PATCH
+			#if KITTY_GRAPHICS_PATCH
+			kgr_reflow_move(oy+term.scr, ny);
+			#endif // KITTY_GRAPHICS_PATCH
 			ox = 0, oy++, nx = 0;
 		} else/* if (col - nx < len - ox) */ {
 			tviewcopy(&bufline[nx], view, ox, col - nx);
@@ -312,9 +296,9 @@ treflow(int col, int row)
 			} else {
 				bufline[col - 1].mode |= ATTR_WRAP;
 			}
-			#if SIXEL_PATCH
-			treflow_moveimages(oy+term.scr, ny);
-			#endif // SIXEL_PATCH
+			#if KITTY_GRAPHICS_PATCH
+			kgr_reflow_move(oy+term.scr, ny);
+			#endif // KITTY_GRAPHICS_PATCH
 			ox += col - nx;
 			nx = 0;
 		}
@@ -384,29 +368,9 @@ treflow(int col, int row)
 		term.histlen[j] = term.histcols[j] = 0;
 	}
 
-	#if SIXEL_PATCH
-	/* move images to the final position */
-	for (im = term.images; im; im = next) {
-		next = im->next;
-		if (im->reflow_y == INT_MIN) {
-			delete_image(im);
-		} else {
-			im->y = im->reflow_y - term.histf + term.scr - (ny + 1);
-			if (im->y - term.scr < -HISTSIZE || im->y - term.scr >= row)
-				delete_image(im);
-		}
-	}
-
-	/* expand images into new text cells */
-	for (im = term.images; im; im = im->next) {
-		j = MIN(im->x + im->cols, col);
-		line = TLINE(im->y);
-		for (i = im->x; i < j; i++) {
-			if (!(line[i].mode & ATTR_SET))
-				line[i].mode |= ATTR_SIXEL;
-		}
-	}
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	kgr_reflow_end(row, ny + 1);
+	#endif // KITTY_GRAPHICS_PATCH
 
 	for (; buflen > 0; ny--, buflen--)
 		free(buf[ny % nlines].line);
@@ -444,9 +408,9 @@ rscrolldown(int n)
 	if ((i = term.scr - n) >= 0) {
 		term.scr = i;
 	} else {
-		#if SIXEL_PATCH
-		scroll_images(n - term.scr);
-		#endif // SIXEL_PATCH
+		#if KITTY_GRAPHICS_PATCH
+		kgr_scroll(n - term.scr);
+		#endif // KITTY_GRAPHICS_PATCH
 		term.scr = 0;
 		if (sel.ob.x != -1 && !sel.alt)
 			selmove(-i);
@@ -499,9 +463,6 @@ void
 tresizealt(int col, int row)
 {
 	int i, j;
-	#if SIXEL_PATCH
-	ImageList *im, *next;
-	#endif // SIXEL_PATCH
 
 	/* return if dimensions haven't changed */
 	if (term.col == col && term.row == row) {
@@ -516,9 +477,9 @@ tresizealt(int col, int row)
 	if (i > 0) {
 		/* ensure that both src and dst are not NULL */
 		memmove(term.line, term.line + i, row * sizeof(Line));
-		#if SIXEL_PATCH
-		scroll_images(-i);
-		#endif // SIXEL_PATCH
+		#if KITTY_GRAPHICS_PATCH
+		kgr_scroll(-i);
+		#endif // KITTY_GRAPHICS_PATCH
 		term.c.y = row - 1;
 	}
 	for (i += row; i < term.row; i++)
@@ -549,18 +510,9 @@ tresizealt(int col, int row)
 	/* reset scrolling region */
 	term.top = 0, term.bot = row - 1;
 
-	#if SIXEL_PATCH
-	/* delete or clip images if they are not inside the screen */
-	for (im = term.images; im; im = next) {
-		next = im->next;
-		if (im->x >= term.col || im->y >= term.row || im->y < 0) {
-			delete_image(im);
-		} else {
-			if ((im->cols = MIN(im->x + im->cols, term.col) - im->x) <= 0)
-				delete_image(im);
-		}
-	}
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	kgr_resize_alt(term.col, term.row);
+	#endif // KITTY_GRAPHICS_PATCH
 
 	/* dirty all lines */
 	tfulldirt();
@@ -606,9 +558,9 @@ kscrolldown(const Arg* a)
 	#endif // SYNC_PATCH
 	tscrolldirt(0, term.row - 1, n);
 
-	#if SIXEL_PATCH
-	scroll_images(-1*n);
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	kgr_scroll(-1*n);
+	#endif // KITTY_GRAPHICS_PATCH
 
 	#if OPENURLONCLICK_PATCH
 	if (n > 0)
@@ -641,9 +593,9 @@ kscrollup(const Arg* a)
 	#endif // SYNC_PATCH
 	tscrolldirt(0, term.row - 1, -n);
 
-	#if SIXEL_PATCH
-	scroll_images(n);
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	kgr_scroll(n);
+	#endif // KITTY_GRAPHICS_PATCH
 
 	#if OPENURLONCLICK_PATCH
 	if (n > 0)
@@ -714,10 +666,6 @@ tscrollup(int top, int bot, int n, int mode)
 	int alt = IS_SET(MODE_ALTSCREEN);
 	int savehist = !alt && top == 0 && mode != SCROLL_NOSAVEHIST;
 	int scr = alt ? 0 : term.scr;
-	#if SIXEL_PATCH
-	int itop = top + scr, ibot = bot + scr;
-	ImageList *im, *next;
-	#endif // SIXEL_PATCH
 
 	if (n <= 0)
 		return;
@@ -770,36 +718,9 @@ tscrollup(int top, int bot, int n, int mode)
 		memcpy(&term.line[bot - n + 1], saved, n * sizeof(Line));
 	}
 
-	#if SIXEL_PATCH
-	if (alt || !savehist) {
-		/* move images, if they are inside the scrolling region */
-		for (im = term.images; im; im = next) {
-			next = im->next;
-			if (im->y >= itop && im->y <= ibot) {
-				im->y -= n;
-				if (im->y < itop)
-					delete_image(im);
-			}
-		}
-	} else {
-		/* move images, if they are inside the scrolling region or scrollback */
-		for (im = term.images; im; im = next) {
-			next = im->next;
-			im->y -= scr;
-			if (im->y < 0) {
-				im->y -= n;
-			} else if (im->y >= top && im->y <= bot) {
-				im->y -= n;
-				if (im->y < top)
-					im->y -= top; // move to scrollback
-			}
-			if (im->y < -HISTSIZE)
-				delete_image(im);
-			else
-				im->y += term.scr;
-		}
-	}
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	kgr_scroll_region(top, bot, n, savehist && !alt, scr, mode != SCROLL_RESIZE);
+	#endif // KITTY_GRAPHICS_PATCH
 
 	if (sel.ob.x != -1 && sel.alt == alt) {
 		if (!savehist) {
@@ -826,11 +747,7 @@ tscrolldown(int top, int n)
 
 	int i, bot = term.bot;
 	int scr = IS_SET(MODE_ALTSCREEN) ? 0 : term.scr;
-	int itop = top + scr, ibot = bot + scr;
 	Line temp;
-	#if SIXEL_PATCH
-	ImageList *im, *next;
-	#endif // SIXEL_PATCH
 
 	if (n <= 0)
 		return;
@@ -848,17 +765,9 @@ tscrolldown(int top, int n)
 		term.line[i-n] = temp;
 	}
 
-	#if SIXEL_PATCH
-	/* move images, if they are inside the scrolling region */
-	for (im = term.images; im; im = next) {
-		next = im->next;
-		if (im->y >= itop && im->y <= ibot) {
-			im->y += n;
-			if (im->y > ibot)
-				delete_image(im);
-		}
-	}
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	kgr_scroll_region(top, bot, -n, 0, scr, 1);
+	#endif // KITTY_GRAPHICS_PATCH
 
 	if (sel.ob.x != -1 && sel.alt == IS_SET(MODE_ALTSCREEN))
 		selscroll(top, bot, n);
@@ -929,6 +838,10 @@ tnew(int col, int row)
 		term.hist[i] = NULL;
 		term.histlen[i] = term.histcols[i] = 0;
 	}
+	#if KITTY_GRAPHICS_PATCH
+	term.kgr = kgr_create();
+	term.kgr_alt = kgr_create();
+	#endif // KITTY_GRAPHICS_PATCH
 	treset();
 }
 
@@ -1005,7 +918,13 @@ tgetglyphs(char *buf, const Glyph *gp, const Glyph *lgp)
 		if (gp->mode & ATTR_WDUMMY) {
 			gp++;
 		} else {
+			#if KITTY_GRAPHICS_PATCH
+			Rune r = (gp->mode & ATTR_KITTY_PLACEHOLDER) ? KGR_PLACEHOLDER_CHAR : gp->u;
+			gp++;
+			buf += utf8encode(r, buf);
+			#else
 			buf += utf8encode((gp++)->u, buf);
+			#endif
 		}
 	return buf;
 }
@@ -1137,9 +1056,9 @@ tswapscreen(void)
 	static int altcol, altrow;
 	Line *tmpline = term.line;
 	int tmpcol = term.col, tmprow = term.row;
-	#if SIXEL_PATCH
-	ImageList *im = term.images;
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	KittyGraphics *kg = term.kgr;
+	#endif // KITTY_GRAPHICS_PATCH
 
 	term.line = altline;
 	term.col = altcol, term.row = altrow;
@@ -1147,10 +1066,10 @@ tswapscreen(void)
 	altcol = tmpcol, altrow = tmprow;
 	term.mode ^= MODE_ALTSCREEN;
 
-	#if SIXEL_PATCH
-	term.images = term.images_alt;
-	term.images_alt = im;
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	term.kgr = term.kgr_alt;
+	term.kgr_alt = kg;
+	#endif // KITTY_GRAPHICS_PATCH
 }
 
 char *
@@ -1186,8 +1105,13 @@ getsel(void)
 
 		for (x = firstx; x <= MIN(lastx, linelen-1); x++) {
 			gp = tviewcell(view, x);
-			if (!(gp->mode & ATTR_WDUMMY))
+			if (!(gp->mode & ATTR_WDUMMY)) {
+				#if KITTY_GRAPHICS_PATCH
+				ptr += utf8encode((gp->mode & ATTR_KITTY_PLACEHOLDER) ? KGR_PLACEHOLDER_CHAR : gp->u, ptr);
+				#else
 				ptr += utf8encode(gp->u, ptr);
+				#endif
+			}
 		}
 		/*
 		 * Copy and pasting of line endings is inconsistent

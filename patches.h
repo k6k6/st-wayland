@@ -402,20 +402,15 @@
  */
 #define SINGLE_DRAWABLE_BUFFER_PATCH 0
 
-/* This patch adds SIXEL graphics support for st.
- * Note that patch/sixel.c/sixel_hls.c come from mintty, licensed under GPL.
- * Known issues:
- *    - Rendering sixel graphics may cause unusual cursor placement, this is
- *      not specific to this variant of st - the same issue is present in
- *      the xterm implementation. This is likely an issue of sixel height
- *      not being detected correctly.
+/* This patch adds Kitty Graphics Protocol support for st (transmission via
+ * direct/file/temp/shm, RGB/RGBA/PNG/zlib, placements, z-index layering,
+ * deletion, feature queries, and Unicode placeholders).
+ * Note that you need to keep the KITTY_GRAPHICS_* lines in config.mk enabled
+ * when including this patch.
  *
- * Note that you need to uncomment the corresponding lines in config.mk when including this patch.
- * This patch is incompatible with the W3M patch.
- *
- * https://gist.github.com/saitoha/70e0fdf22e3e8f63ce937c7f7da71809
+ * https://sw.kovidgoyal.net/kitty/graphics-protocol/
  */
-#define SIXEL_PATCH 1
+#define KITTY_GRAPHICS_PATCH 1
 
 /* This patch allows clients to embed into the st window and is useful if you tend to
  * start X applications from the terminal. For example:

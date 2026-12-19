@@ -15,8 +15,10 @@ WAYLAND_PROTOCOLS = `$(PKG_CONFIG) --variable=pkgdatadir wayland-protocols`
 
 # LIGATURES_PATCH uses fcft's text-run shaping support.
 
-# Uncomment this for the SIXEL patch / SIXEL_PATCH
-SIXEL_C = sixel.c sixel_hls.c
+# KITTY_GRAPHICS_PATCH: Kitty Graphics Protocol support (requires zlib, libpng)
+KITTY_GRAPHICS_C = kitty_graphics.c
+KITTY_GRAPHICS_INCS = `$(PKG_CONFIG) --cflags zlib libpng`
+KITTY_GRAPHICS_LIBS = `$(PKG_CONFIG) --libs zlib libpng`
 
 # netwmicon patch: on Wayland the icon is resolved from the desktop entry
 # (app_id), no image library is needed.
@@ -31,12 +33,12 @@ FCFT_LIBS = -lfcft `$(PKG_CONFIG) --libs pixman-1`
 INCS = `$(PKG_CONFIG) --cflags wayland-client wayland-cursor xkbcommon` \
        `$(PKG_CONFIG) --cflags fontconfig` \
        `$(PKG_CONFIG) --cflags freetype2` \
-       $(FCFT_INCS)
+       $(FCFT_INCS) $(KITTY_GRAPHICS_INCS)
 LIBS = -lm -lutil -lrt \
        `$(PKG_CONFIG) --libs wayland-client wayland-cursor xkbcommon` \
        `$(PKG_CONFIG) --libs fontconfig` \
        `$(PKG_CONFIG) --libs freetype2` \
-       $(NETWMICON_LIBS) $(FCFT_LIBS)
+       $(NETWMICON_LIBS) $(FCFT_LIBS) $(KITTY_GRAPHICS_LIBS)
 
 # flags
 CFLAGS = -O2 -march=native -flto

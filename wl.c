@@ -44,9 +44,9 @@ char *argv0;
 #include "st.h"
 #include "win.h"
 
-#if SIXEL_PATCH
-#include "sixel.h"
-#endif // SIXEL_PATCH
+#if KITTY_GRAPHICS_PATCH
+#include "kitty_graphics.h"
+#endif // KITTY_GRAPHICS_PATCH
 
 #if UNDERCURL_PATCH
 /* Undercurl slope types */
@@ -1479,36 +1479,23 @@ zoom(const Arg *arg)
 	Arg larg;
 
 	larg.f = usedfontsize + arg->f;
-	#if SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
 	if (larg.f >= 1.0)
 		zoomabs(&larg);
 	#else
 	zoomabs(&larg);
-	#endif // SIXEL_PATCH
+	#endif // KITTY_GRAPHICS_PATCH
 }
 
 void
 zoomabs(const Arg *arg)
 {
-	#if SIXEL_PATCH
-	int i;
-	ImageList *im;
-	#endif // SIXEL_PATCH
-
 	xunloadfonts();
 	xloadfonts(usedfont, arg->f);
 
-	#if SIXEL_PATCH
-	/* delete old pixmaps so that xfinishdraw() can create new scaled ones */
-	for (im = term.images, i = 0; i < 2; i++, im = term.images_alt) {
-		for (; im; im = im->next) {
-			if (im->pixmap)
-				pixman_image_unref(im->pixmap);
-			im->pixmap = NULL;
-			im->clipmask = NULL;
-		}
-	}
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	kgr_invalidate_caches();
+	#endif // KITTY_GRAPHICS_PATCH
 
 	cresize(0, 0);
 	redraw();
@@ -2159,6 +2146,9 @@ xloadcols(void)
 	xloadalpha();
 	forcedraw = 1;
 	loaded = 1;
+	#if KITTY_GRAPHICS_PATCH
+	kgr_palette_changed();
+	#endif // KITTY_GRAPHICS_PATCH
 }
 #else
 void
@@ -2184,6 +2174,9 @@ xloadcols(void)
 	#endif // ALPHA_PATCH
 	forcedraw = 1;
 	loaded = 1;
+	#if KITTY_GRAPHICS_PATCH
+	kgr_palette_changed();
+	#endif // KITTY_GRAPHICS_PATCH
 }
 #endif // ALPHA_FOCUS_HIGHLIGHT_PATCH
 
@@ -2199,6 +2192,53 @@ xgetcolor(int x, unsigned char *r, unsigned char *g, unsigned char *b)
 
 	return 0;
 }
+
+#if KITTY_GRAPHICS_PATCH
+void
+xkgr_palette_color(uint8_t idx, unsigned char *r, unsigned char *g, unsigned char *b)
+{
+	int rc;
+	if (idx <= 247) {
+		rc = xgetcolor(idx, r, g, b);
+	} else {
+		switch (idx) {
+		case 248:
+			rc = xgetcolor((int)defaultbg, r, g, b);
+			break;
+		case 249:
+			rc = xgetcolor((int)defaultfg, r, g, b);
+			break;
+		case 250:
+			#if SELECTION_COLORS_PATCH
+			rc = xgetcolor((int)selectionbg, r, g, b);
+			#else
+			rc = xgetcolor((int)defaultfg, r, g, b);
+			#endif
+			break;
+		case 251:
+			#if SELECTION_COLORS_PATCH
+			rc = xgetcolor((int)selectionfg, r, g, b);
+			#else
+			rc = xgetcolor((int)defaultbg, r, g, b);
+			#endif
+			break;
+		case 252:
+			rc = xgetcolor((int)defaultcs, r, g, b);
+			break;
+		case 253:
+			rc = xgetcolor((int)defaultrcs, r, g, b);
+			break;
+		case 254:
+		case 255:
+		default:
+			rc = xgetcolor((int)defaultfg, r, g, b);
+			break;
+		}
+	}
+	if (rc)
+		*r = *g = *b = 0;
+}
+#endif // KITTY_GRAPHICS_PATCH
 
 int
 xsetcolorname(int x, const char *name)
@@ -2222,6 +2262,10 @@ xsetcolorname(int x, const char *name)
 	)
 		xloadalpha();
 	#endif // ALPHA_PATCH
+
+	#if KITTY_GRAPHICS_PATCH
+	kgr_palette_changed();
+	#endif // KITTY_GRAPHICS_PATCH
 	return 0;
 }
 
@@ -2543,15 +2587,9 @@ setscale(double scale)
 	if (dc.font.match) {
 		xunloadfonts();
 		xloadfonts(usedfont, usedfontsize);
-		#if SIXEL_PATCH
-		for (int i = 0; i < 2; i++) {
-			for (ImageList *im = i ? term.images_alt : term.images; im; im = im->next) {
-				if (im->pixmap)
-					pixman_image_unref(im->pixmap);
-				im->pixmap = NULL;
-			}
-		}
-		#endif // SIXEL_PATCH
+		#if KITTY_GRAPHICS_PATCH
+		kgr_invalidate_caches();
+		#endif // KITTY_GRAPHICS_PATCH
 		xhints();
 	}
 	if (xw.configured)
@@ -3459,9 +3497,17 @@ xinit(int cols, int rows)
 }
 
 
+#if KITTY_GRAPHICS_PATCH
+static int kgr_draw_pass = -1;
+#endif // KITTY_GRAPHICS_PATCH
+
 int
 xmakeglyphfontspecs(GlyphFontSpec *specs, const Glyph *glyphs, int len, int x, int y)
 {
+	#if KITTY_GRAPHICS_PATCH
+	if (len > 0 && (glyphs[0].mode & ATTR_KITTY_PLACEHOLDER))
+		return 0;
+	#endif // KITTY_GRAPHICS_PATCH
 	return fcftspecs(specs, glyphs, len, x, y);
 }
 
@@ -3674,6 +3720,10 @@ xdrawglyphfontspecs(const GlyphFontSpec *specs, Glyph base, int len, int x, int 
 	if (base.mode & ATTR_INVISIBLE)
 		fg = bg;
 
+	#if KITTY_GRAPHICS_PATCH
+	int is_default_bg = (bg == &dc.col[defaultbg]);
+	#endif // KITTY_GRAPHICS_PATCH
+
 	#if INVERT_PATCH
 	if (invertcolors) {
 		revfg = invertedcolor(fg);
@@ -3687,6 +3737,9 @@ xdrawglyphfontspecs(const GlyphFontSpec *specs, Glyph base, int len, int x, int 
 	if (base.mode & ATTR_HIGHLIGHT) {
 		fg = &dc.col[(base.mode & ATTR_REVERSE) ? highlightbg : highlightfg];
 		bg = &dc.col[(base.mode & ATTR_REVERSE) ? highlightfg : highlightbg];
+		#if KITTY_GRAPHICS_PATCH
+		is_default_bg = 0;
+		#endif // KITTY_GRAPHICS_PATCH
 	}
 	#endif // KEYBOARDSELECT_PATCH
 
@@ -3701,6 +3754,14 @@ xdrawglyphfontspecs(const GlyphFontSpec *specs, Glyph base, int len, int x, int 
 	#if WIDE_GLYPHS_PATCH
 	if (dmode & DRAW_BG) {
 	#endif // WIDE_GLYPHS_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	if (kgr_draw_pass == PASS_FG) {
+		/* Backgrounds were already drawn in PASS_BG_DEFAULT / PASS_BG_NONDEFAULT. */
+	} else if (kgr_draw_pass == PASS_BG_NONDEFAULT) {
+		if (!is_default_bg)
+			drawrect(bg, winx, winy, width, win.ch);
+	} else {
+	#endif // KITTY_GRAPHICS_PATCH
 	/* Intelligent cleaning up of the borders. */
 	#if ANYSIZE_PATCH
 	if (x == 0) {
@@ -3733,10 +3794,23 @@ xdrawglyphfontspecs(const GlyphFontSpec *specs, Glyph base, int len, int x, int 
 	#endif // ANYSIZE_PATCH
 
 	/* Fill the background */
+	#if KITTY_GRAPHICS_PATCH
+	drawrect(kgr_draw_pass == PASS_BG_DEFAULT ? &dc.col[defaultbg] : bg,
+	         winx, winy, width, win.ch);
+	}
+	#else
 	drawrect(bg, winx, winy, width, win.ch);
+	#endif // KITTY_GRAPHICS_PATCH
 	#if WIDE_GLYPHS_PATCH
 	}
 	#endif // WIDE_GLYPHS_PATCH
+
+	#if KITTY_GRAPHICS_PATCH
+	if (kgr_draw_pass == PASS_BG_DEFAULT || kgr_draw_pass == PASS_BG_NONDEFAULT)
+		return;
+	if (base.mode & ATTR_KITTY_PLACEHOLDER)
+		return;
+	#endif // KITTY_GRAPHICS_PATCH
 
 	/* Color glyphs carry their own RGB values, so changing fg to bg cannot
 	 * hide them. Leave the freshly painted background intact, including its
@@ -4548,6 +4622,10 @@ scrollable(void)
 	if (IS_SET(MODE_KBDSELECT)) /* paints a cursor and bars of its own */
 		return 0;
 	#endif // KEYBOARDSELECT_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	if (kgr_has_visible())
+		return 0;
+	#endif // KITTY_GRAPHICS_PATCH
 	return lastbuf && lastbuf->width == win.w && lastbuf->height == win.h &&
 		win.ch > 0 && top >= 0 && top + term.row * win.ch <= win.h;
 }
@@ -4862,9 +4940,9 @@ paintprepare(void)
 	#if KEYBOARDSELECT_PATCH
 	blocked |= IS_SET(MODE_KBDSELECT);
 	#endif
-	#if SIXEL_PATCH
-	blocked |= term.images != NULL;
-	#endif
+	#if KITTY_GRAPHICS_PATCH
+	blocked |= kgr_has_visible();
+	#endif // KITTY_GRAPHICS_PATCH
 	#if OPENURLONCLICK_PATCH
 	blocked |= url_y2 >= 0;
 	#endif
@@ -5091,136 +5169,308 @@ xdrawline(Line line, int x1, int y1, int x2)
 	#endif
 }
 
-#if SIXEL_PATCH
-static pixman_image_t *
-sixelsurface(const ImageList *im, int width, int height)
+#if KITTY_GRAPHICS_PATCH
+static int
+kgr_placement_cmp(const KittyPlacement *a, const KittyPlacement *b)
 {
-	pixman_image_t *src, *scaled = NULL;
-	pixman_transform_t transform;
-	pixman_fixed_t *filter;
-	int nfilter;
-
-	if (width <= 0 || height <= 0 || im->width <= 0 || im->height <= 0 ||
-	    im->width > INT_MAX / 4)
-		return NULL;
-	/* im owns these pixels across zoom/output-scale rebuilds. */
-	src = pixman_image_create_bits_no_clear(PIXMAN_a8r8g8b8,
-		im->width, im->height, (uint32_t *)im->pixels, im->width * 4);
-	if (!src || (width == im->width && height == im->height))
-		return src;
-	scaled = pixman_image_create_bits(PIXMAN_a8r8g8b8, width, height, NULL, 0);
-	if (!scaled)
-		goto fail;
-	pixman_transform_init_scale(&transform,
-		pixman_double_to_fixed((double)im->width / width),
-		pixman_double_to_fixed((double)im->height / height));
-	if (!pixman_image_set_transform(src, &transform))
-		goto fail;
-	/* Integrate source pixels when reducing, interpolate when enlarging.
-	 * FILTER_GOOD alone is bilinear in pixman and aliases downscaled images.
-	 * NONE repetition matches the transparent outside of the original image. */
-	filter = pixman_filter_create_separable_convolution(&nfilter,
-		transform.matrix[0][0], transform.matrix[1][1],
-		width < im->width ? PIXMAN_KERNEL_BOX : PIXMAN_KERNEL_LINEAR,
-		height < im->height ? PIXMAN_KERNEL_BOX : PIXMAN_KERNEL_LINEAR,
-		width < im->width ? PIXMAN_KERNEL_BOX : PIXMAN_KERNEL_IMPULSE,
-		height < im->height ? PIXMAN_KERNEL_BOX : PIXMAN_KERNEL_IMPULSE, 8, 8);
-	if (!filter)
-		goto fail;
-	int ok = pixman_image_set_filter(src, PIXMAN_FILTER_SEPARABLE_CONVOLUTION,
-		filter, nfilter);
-	free(filter);
-	if (!ok)
-		goto fail;
-	pixman_image_set_repeat(src, PIXMAN_REPEAT_NONE);
-	pixman_image_composite32(PIXMAN_OP_SRC, src, NULL, scaled,
-		0, 0, 0, 0, 0, 0, width, height);
-	pixman_image_unref(src);
-	return scaled;
-fail:
-	if (scaled)
-		pixman_image_unref(scaled);
-	pixman_image_unref(src);
-	return NULL;
+	if (a->z != b->z)
+		return a->z < b->z ? -1 : 1;
+	if (a->img_id != b->img_id)
+		return a->img_id < b->img_id ? -1 : 1;
+	if (a->id != b->id)
+		return a->id < b->id ? -1 : 1;
+	return 0;
 }
-#endif
+
+static void
+kgr_ensure_scaled(KittyPlacement *p, int dst_w, int dst_h)
+{
+	kgr_ensure_image_pixels(p->img);
+	if (p->scaled && p->scaled_cw == win.cw && p->scaled_ch == win.ch &&
+	    p->scaled_w == dst_w && p->scaled_h == dst_h &&
+	    p->scaled_gen == p->img->pixel_gen)
+		return;
+	if (p->scaled) {
+		pixman_image_unref(p->scaled);
+		p->scaled = NULL;
+	}
+	p->scaled = kgr_scale_surface(p->img->pixels, p->img->width, p->img->height,
+	                              p->src_x, p->src_y, p->src_w, p->src_h,
+	                              dst_w, dst_h);
+	if (p->scaled) {
+		p->scaled_w = dst_w;
+		p->scaled_h = dst_h;
+		p->scaled_cw = win.cw;
+		p->scaled_ch = win.ch;
+		p->scaled_gen = p->img->pixel_gen;
+	}
+}
+
+static void
+kgr_composite_clipped(const KittyPlacement *p, int sx, int sy, int dx, int dy,
+                      int w, int h, int clip_x1, int clip_y1, int clip_x2, int clip_y2)
+{
+	int cx1 = MAX(dx, clip_x1);
+	int cy1 = MAX(dy, clip_y1);
+	int cx2 = MIN(dx + w, clip_x2);
+	int cy2 = MIN(dy + h, clip_y2);
+	if (!p->scaled || cx2 <= cx1 || cy2 <= cy1)
+		return;
+	pixman_image_composite32(p->img->opaque ? PIXMAN_OP_SRC : PIXMAN_OP_OVER,
+		p->scaled, NULL, xw.pix,
+		sx + (cx1 - dx), sy + (cy1 - dy),
+		0, 0,
+		cx1, cy1, cx2 - cx1, cy2 - cy1);
+	adddamage(cx1, cy1, cx2 - cx1, cy2 - cy1);
+}
+
+static void
+kgr_draw_placeholder_run(int screen_y, int screen_x, int run_len,
+                         uint32_t img_id, uint32_t placement_id,
+                         int img_col, int img_row,
+                         int bw, int bh, int clip_x2, int clip_y2)
+{
+	KittyPlacement *vp = kgr_find_virtual(img_id, placement_id);
+	int vcols, vrows, dst_w, dst_h, pad_x, pad_y;
+	int run_bx1, run_bx2, run_by1, run_by2;
+	int ix1, ix2, iy1, iy2;
+
+	if (!vp || !vp->img)
+		return;
+	kgr_placement_geometry(vp, win.cw, win.ch, &vcols, &vrows,
+	                       &dst_w, &dst_h, &pad_x, &pad_y);
+	if (dst_w <= 0 || dst_h <= 0)
+		return;
+	kgr_ensure_scaled(vp, dst_w, dst_h);
+	if (!vp->scaled)
+		return;
+	vp->img->is_drawn = 1;
+
+	run_bx1 = img_col * win.cw;
+	run_bx2 = (img_col + run_len) * win.cw;
+	run_by1 = img_row * win.ch;
+	run_by2 = (img_row + 1) * win.ch;
+
+	ix1 = MAX(run_bx1, pad_x);
+	ix2 = MIN(run_bx2, pad_x + dst_w);
+	iy1 = MAX(run_by1, pad_y);
+	iy2 = MIN(run_by2, pad_y + dst_h);
+	if (ix2 <= ix1 || iy2 <= iy1)
+		return;
+
+	kgr_composite_clipped(vp, ix1 - pad_x, iy1 - pad_y,
+	                      bw + screen_x * win.cw + (ix1 - run_bx1),
+	                      bh + screen_y * win.ch + (iy1 - run_by1),
+	                      ix2 - ix1, iy2 - iy1,
+	                      bw, bh, clip_x2, clip_y2);
+}
 
 void
-xfinishdraw(void)
+xdrawline_pass(Line line, int x1, int y1, int x2, int pass)
 {
-	#if SIXEL_PATCH
-	ImageList *im, *next;
-	pixman_image_t *scaled;
-	int width, height;
-	int del, desty, mode, x1, x2, xend;
+	int saved = kgr_draw_pass;
+	kgr_draw_pass = pass;
+	drawline(line, x1, y1, x2);
+	kgr_draw_pass = saved;
+}
+
+void
+xdrawkittyimages(int layer)
+{
+	KittyGraphics *g = term.kgr;
+	KittyPlacement *stack_list[64];
+	KittyPlacement **list = stack_list;
+	size_t count = 0, cap = LEN(stack_list);
+	KittyPlacement *p;
 	#if ANYSIZE_PATCH
 	int bw = win.hborderpx, bh = win.vborderpx;
 	#else
 	int bw = borderpx, bh = borderpx;
-	#endif // ANYSIZE_PATCH
-	Line line;
+	#endif
+	int clip_x2 = bw + term.col * win.cw;
+	int clip_y2 = bh + term.row * win.ch;
 
-	/* the images are painted with their own clip */
+	if (!g || !xw.pix)
+		return;
+
+	#if KEYBOARDSELECT_PATCH && REFLOW_PATCH
+	if (IS_SET(MODE_KBDSELECT) && kbds_issearchmode())
+		clip_y2 = bh + MAX(0, term.row - 1) * win.ch;
+	#endif
+
 	resetclip();
 
-	for (im = term.images; im; im = next) {
-		next = im->next;
-
-		/* do not draw or process the image, if it is not visible */
-		if (im->x >= term.col || im->y >= term.row || im->y < 0)
+	for (p = g->placements; p; p = p->next) {
+		int pmask, px, py;
+		int ec, er;
+		if (p->is_virtual || !p->img)
 			continue;
-
-		#if KEYBOARDSELECT_PATCH && REFLOW_PATCH
-		/* do not draw the image on the search bar */
-		if (im->y == term.row-1 && IS_SET(MODE_KBDSELECT) && kbds_issearchmode())
+		if (!kgr_resolve_placement_pos(g, p, &px, &py, NULL))
 			continue;
-		#endif // KEYBOARDSELECT_PATCH
-
-		/* scale the image */
-		width = MAX(im->width * win.cw / im->cw, 1);
-		height = MAX(im->height * win.ch / im->ch, 1);
-		if (!im->pixmap) {
-			im->pixmap = sixelsurface(im, width, height);
-			if (!im->pixmap)
-				continue;
+		ec = p->eff_cols > 0 ? p->eff_cols : 1;
+		er = p->eff_rows > 0 ? p->eff_rows : 1;
+		if (py + er <= 0 || py >= term.row || px + ec <= 0 || px >= term.col)
+			continue;
+		if (p->z < KGR_Z_BELOW_BG_LIMIT)
+			pmask = KGR_LAYER_BELOW_BG;
+		else if (p->z < 0)
+			pmask = KGR_LAYER_BELOW_TEXT;
+		else
+			pmask = KGR_LAYER_ABOVE_TEXT;
+		if (!(pmask & layer))
+			continue;
+		if (count == cap) {
+			size_t ncap = cap * 2;
+			KittyPlacement **nlist = (list == stack_list)
+				? xmalloc(ncap * sizeof(*nlist))
+				: xrealloc(list, ncap * sizeof(*nlist));
+			if (list == stack_list)
+				memcpy(nlist, stack_list, count * sizeof(*nlist));
+			list = nlist;
+			cap = ncap;
 		}
-		scaled = im->pixmap;
-
-		desty = bh + im->y * win.ch;
-
-		/* draw only the parts of the image that are not erased */
-		#if SCROLLBACK_PATCH || REFLOW_PATCH
-		line = TLINE(im->y) + im->x;
-		#else
-		line = term.line[im->y] + im->x;
-		#endif // SCROLLBACK_PATCH || REFLOW_PATCH
-		xend = MIN(im->x + im->cols, term.col);
-		for (del = 1, x1 = im->x; x1 < xend; x1 = x2) {
-			mode = line->mode & ATTR_SIXEL;
-			for (x2 = x1 + 1; x2 < xend; x2++) {
-				if (((++line)->mode & ATTR_SIXEL) != mode)
-					break;
-			}
-			if (mode) {
-				int sx = (x1 - im->x) * win.cw;
-				int sw = MIN((x2 - x1) * win.cw, width - sx);
-				int dx = bw + x1 * win.cw;
-				if (sw <= 0)
-					continue;
-				/* Pixman clips to the destination image bounds. Source offsets
-				 * select only terminal cells still marked as SIXEL. */
-				pixman_image_composite32(im->transparent ? PIXMAN_OP_OVER : PIXMAN_OP_SRC,
-					scaled, NULL, xw.pix, sx, 0, 0, 0, dx, desty, sw, height);
-				adddamage(dx, desty, sw, height);
-				del = 0;
-			}
-		}
-
-		/* if all the parts are erased, we can delete the entire image */
-		if (del && im->x + im->cols <= term.col)
-			delete_image(im);
+		list[count++] = p;
 	}
-	#endif // SIXEL_PATCH
+
+	/* Stable insertion sort by (z, img_id, placement_id). */
+	for (size_t i = 1; i < count; i++) {
+		KittyPlacement *key = list[i];
+		size_t j = i;
+		while (j > 0 && kgr_placement_cmp(list[j - 1], key) > 0) {
+			list[j] = list[j - 1];
+			j--;
+		}
+		list[j] = key;
+	}
+
+	size_t idx = 0;
+	if (layer & KGR_LAYER_BELOW_TEXT) {
+		/* Draw z < -1 placements before Unicode placeholders (z = -1). */
+		for (; idx < count && list[idx]->z < -1; idx++) {
+			int eff_cols, eff_rows, dst_w, dst_h, pad_x, pad_y, px, py;
+			p = list[idx];
+			if (!kgr_resolve_placement_pos(g, p, &px, &py, NULL))
+				continue;
+			kgr_placement_geometry(p, win.cw, win.ch, &eff_cols, &eff_rows,
+			                       &dst_w, &dst_h, &pad_x, &pad_y);
+			if (dst_w <= 0 || dst_h <= 0)
+				continue;
+			kgr_ensure_scaled(p, dst_w, dst_h);
+			if (!p->scaled)
+				continue;
+			p->img->is_drawn = 1;
+			kgr_composite_clipped(p, 0, 0,
+			                      bw + px * win.cw + p->cell_x_offset + pad_x,
+			                      bh + py * win.ch + p->cell_y_offset + pad_y,
+			                      dst_w, dst_h, bw, bh, clip_x2, clip_y2);
+		}
+
+		/* Render Unicode placeholders at z = -1 (below text & cursor). */
+		int max_row = term.row;
+		#if KEYBOARDSELECT_PATCH && REFLOW_PATCH
+		if (IS_SET(MODE_KBDSELECT) && kbds_issearchmode())
+			max_row = MAX(0, term.row - 1);
+		#endif
+		for (int y = 0; y < max_row; y++) {
+			#if SCROLLBACK_PATCH || REFLOW_PATCH
+			Line line = TLINE(y);
+			#else
+			Line line = term.line[y];
+			#endif
+			uint32_t run_len = 0;
+			uint32_t prev_low24 = 0, prev_pid = 0;
+			uint32_t prev_msb = 0, prev_row = 0, prev_col = 0;
+
+			for (int x = 0; x < term.col; x++) {
+				int is_ph = (line[x].mode & ATTR_KITTY_PLACEHOLDER) != 0;
+				uint32_t cur_low24 = 0, cur_pid = 0;
+				uint32_t cur_msb = 0, cur_row = 0, cur_col = 0;
+				if (is_ph) {
+					cur_low24 = IS_TRUECOL(line[x].fg)
+						? (line[x].fg & 0xffffffu)
+						: (line[x].fg & 0xffu);
+					#if UNDERCURL_PATCH
+					if (UL_CTYPE(line[x].ul) == UC_RGB)
+						cur_pid = UL_RGB(line[x].ul);
+					else if (UL_CTYPE(line[x].ul) == UC_INDEX)
+						cur_pid = UL_RGB(line[x].ul) & 0xffu;
+					#endif
+					cur_row = KPH_ROW(line[x].u);
+					cur_col = KPH_COL(line[x].u);
+					cur_msb = KPH_MSB(line[x].u);
+				}
+				if (run_len > 0 && is_ph &&
+				    cur_low24 == prev_low24 && cur_pid == prev_pid &&
+				    (!cur_row || cur_row == prev_row) &&
+				    (!cur_col || cur_col == prev_col + 1) &&
+				    (!cur_msb || cur_msb == prev_msb)) {
+					run_len++;
+					cur_row = MAX(prev_row, 1u);
+					cur_col = prev_col + 1;
+					cur_msb = MAX(prev_msb, 1u);
+				} else {
+					if (run_len > 0) {
+						uint32_t img_id = prev_low24 | ((prev_msb - 1u) << 24);
+						kgr_draw_placeholder_run(y, x - (int)run_len, (int)run_len,
+						                         img_id, prev_pid,
+						                         (int)(prev_col - run_len), (int)(prev_row - 1),
+						                         bw, bh, clip_x2, clip_y2);
+					}
+					if (is_ph) {
+						run_len = 1;
+						if (!cur_col) cur_col = 1;
+						if (!cur_row) cur_row = 1;
+						if (!cur_msb) cur_msb = 1;
+					} else {
+						run_len = 0;
+					}
+				}
+				prev_low24 = cur_low24;
+				prev_pid = cur_pid;
+				prev_msb = cur_msb;
+				prev_row = cur_row;
+				prev_col = cur_col;
+			}
+			if (run_len > 0) {
+				uint32_t img_id = prev_low24 | ((prev_msb - 1u) << 24);
+				kgr_draw_placeholder_run(y, term.col - (int)run_len, (int)run_len,
+				                         img_id, prev_pid,
+				                         (int)(prev_col - run_len), (int)(prev_row - 1),
+				                         bw, bh, clip_x2, clip_y2);
+			}
+		}
+	}
+
+	for (; idx < count; idx++) {
+		int eff_cols, eff_rows, dst_w, dst_h, pad_x, pad_y, px, py;
+		p = list[idx];
+		if (!kgr_resolve_placement_pos(g, p, &px, &py, NULL))
+			continue;
+		kgr_placement_geometry(p, win.cw, win.ch, &eff_cols, &eff_rows,
+		                       &dst_w, &dst_h, &pad_x, &pad_y);
+		if (dst_w <= 0 || dst_h <= 0)
+			continue;
+		kgr_ensure_scaled(p, dst_w, dst_h);
+		if (!p->scaled)
+			continue;
+		p->img->is_drawn = 1;
+		kgr_composite_clipped(p, 0, 0,
+		                      bw + px * win.cw + p->cell_x_offset + pad_x,
+		                      bh + py * win.ch + p->cell_y_offset + pad_y,
+		                      dst_w, dst_h, bw, bh, clip_x2, clip_y2);
+	}
+
+	if (list != stack_list)
+		free(list);
+}
+#endif // KITTY_GRAPHICS_PATCH
+
+void
+xfinishdraw(void)
+{
+	#if KITTY_GRAPHICS_PATCH
+	xdrawkittyimages(KGR_LAYER_ABOVE_TEXT);
+	#endif // KITTY_GRAPHICS_PATCH
 
 	#if CURSOR_TRAIL_PATCH
 	struct timespec trailnow;
@@ -5739,6 +5989,17 @@ run(void)
 			needdraw = 1;
 		#endif
 
+		#if KITTY_GRAPHICS_PATCH
+		{
+			double anim_wait = -1.0;
+			int64_t now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+			if (kgr_tick_animations(now_ms, &anim_wait))
+				needdraw = 1;
+			if (anim_wait >= 0 && (timeout < 0 || anim_wait < timeout))
+				timeout = anim_wait;
+		}
+		#endif
+
 		/*
 		 * Unlike X11, the compositor answers every commit with a
 		 * wl_buffer.release event, which wakes this loop up.  Only
@@ -5804,6 +6065,15 @@ run(void)
 		bt = trimtextruns(&now);
 		if (bt >= 0 && (timeout < 0 || bt < timeout))
 			timeout = bt;
+		#endif
+		#if KITTY_GRAPHICS_PATCH
+		{
+			double anim_wait = -1.0;
+			int64_t now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+			kgr_next_anim_timeout(now_ms, &anim_wait);
+			if (anim_wait >= 0 && (timeout < 0 || anim_wait < timeout))
+				timeout = anim_wait;
+		}
 		#endif
 	}
 }

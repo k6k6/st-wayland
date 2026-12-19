@@ -144,10 +144,13 @@ static void state(int step)
 			#endif
 		}
 	}
-	#if SIXEL_PATCH
-	for (ImageList *im = term.images; im; im = im->next) {
-		hash(im->x); hash(im->y); hash(im->cols); hash(im->width); hash(im->height);
-		for (int i = 0; i < im->width * im->height * 4; i++) hash(im->pixels[i]);
+	#if KITTY_GRAPHICS_PATCH
+	if (term.kgr) {
+		for (KittyPlacement *p = term.kgr->placements; p; p = p->next) {
+			hash(p->x); hash(p->y); hash(p->eff_cols); hash(p->eff_rows);
+			hash(p->img->width); hash(p->img->height);
+			for (size_t i = 0; i < p->img->bytes; i++) hash(p->img->pixels[i]);
+		}
 	}
 	#endif
 	char *text = getsel();
@@ -170,8 +173,8 @@ static void codec(void)
 			Glyph last = {.u = run % 2 ? ' ' : 0x4e2d,
 				.mode = run % 3 ? ATTR_SET | ATTR_UNDERLINE : ATTR_WRAP,
 				.fg = 0x1001122, .bg = 0x1034455};
-			#if SIXEL_PATCH
-			if (!(run % 3)) last.mode |= ATTR_SIXEL;
+			#if KITTY_GRAPHICS_PATCH
+			if (!(run % 3)) last.mode |= ATTR_KITTY_PLACEHOLDER;
 			#endif
 			#if UNDERCURL_PATCH
 			last.ul = 0x24123456;
@@ -220,8 +223,11 @@ static void keyboard(void)
 
 static void images(void)
 {
-#if SIXEL_PATCH
-	feed("\033[r\033[2J\033[2;2H\033P0;1q\"1;1;40;48#1;2;100;0;0!40~-!40C-!40~-!40C-!40~-!40C-!40~-!40C\033\\");
+#if KITTY_GRAPHICS_PATCH
+	/* 4x4 RGB image (48 bytes = 64 base64 chars), placed at (2,2) as 5x4 cells. */
+	feed("\033[r\033[2J\033[2;2H\033_Ga=T,f=24,s=4,v=4,c=5,r=4,q=2;"
+	     "/wAAAP8AAAAA/wAAAP8AAAAA/wAAAP8AAAAA/wAAAP8AAAAA"
+	     "AP8AAP8AAP8AAP8A" "\033\\");
 	for (int i = 0; i < 18; i++) feed("line %d\r\n", i);
 	kscrollup(&(Arg){.i = 12});
 	tresize(41, 18); state(-10);
@@ -445,6 +451,6 @@ int main(void)
 #endif
 	readscans();
 	reflowmemory();
-	puts("PASS: history cells, wraps, styles, SIXEL, selection, scrolling, resize and reflow");
+	puts("PASS: history cells, wraps, styles, Kitty graphics, selection, scrolling, resize and reflow");
 	return 0;
 }

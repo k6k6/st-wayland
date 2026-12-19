@@ -130,9 +130,9 @@ enum glyph_attribute {
 	#if LIGATURES_PATCH
 	ATTR_LIGA           = 1 << 15,
 	#endif // LIGATURES_PATCH
-	#if SIXEL_PATCH
-	ATTR_SIXEL          = 1 << 16,
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	ATTR_KITTY_PLACEHOLDER = 1 << 16,
+	#endif // KITTY_GRAPHICS_PATCH
 	#if KEYBOARDSELECT_PATCH && REFLOW_PATCH
 	ATTR_HIGHLIGHT      = 1 << 17,
 	#endif // KEYBOARDSELECT_PATCH
@@ -142,25 +142,21 @@ enum glyph_attribute {
 	#endif // OSC133_PATCH
 };
 
-#if SIXEL_PATCH
-typedef struct _ImageList {
-	struct _ImageList *next, *prev;
-	unsigned char *pixels;
-	pixman_image_t *pixmap;
-	void *clipmask;
-	int width;
-	int height;
-	int x;
-	int y;
-	#if REFLOW_PATCH
-	int reflow_y;
-	#endif // REFLOW_PATCH
-	int cols;
-	int cw;
-	int ch;
-	int transparent;
-} ImageList;
-#endif // SIXEL_PATCH
+#if KITTY_GRAPHICS_PATCH
+#define KGR_PLACEHOLDER_CHAR 0x10EEEEu
+/* Pack up to 3 Kitty row/col/id-MSB diacritics into the 32-bit Glyph.u field:
+ * 9b row (0=unset, 1..297), 9b col (0=unset, 1..297),
+ * 9b id_msb (0=unset, 1..256), 2b ndiac (0..3) = 29 bits. Keeps Glyph at 20B. */
+#define KPH_PACK(row, col, msb, ndiac) \
+	(((uint32_t)(row) & 0x1ffu) | (((uint32_t)(col) & 0x1ffu) << 9) | \
+	 (((uint32_t)(msb) & 0x1ffu) << 18) | (((uint32_t)(ndiac) & 0x3u) << 27))
+#define KPH_ROW(u)   ((u) & 0x1ffu)
+#define KPH_COL(u)   (((u) >> 9) & 0x1ffu)
+#define KPH_MSB(u)   (((u) >> 18) & 0x1ffu)
+#define KPH_NDIAC(u) (((u) >> 27) & 0x3u)
+
+typedef struct KittyGraphics KittyGraphics;
+#endif // KITTY_GRAPHICS_PATCH
 
 #if WIDE_GLYPHS_PATCH
 enum drawing_mode {
@@ -313,10 +309,10 @@ typedef struct {
 	int charset;  /* current charset */
 	int icharset; /* selected charset for sequence */
 	int *tabs;
-	#if SIXEL_PATCH
-	ImageList *images;     /* sixel images */
-	ImageList *images_alt; /* sixel images for alternate screen */
-	#endif // SIXEL_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	KittyGraphics *kgr;     /* kitty graphics state for active screen */
+	KittyGraphics *kgr_alt; /* kitty graphics state for alternate screen */
+	#endif // KITTY_GRAPHICS_PATCH
 	Rune lastc;   /* last printed char outside of sequence, 0 if control */
 	#if OSC7_PATCH
 	char* cwd;    /* current working directory */
@@ -509,6 +505,7 @@ void ttyhangup(void);
 int ttynew(const char *, char *, const char *, char **);
 size_t ttyread(void);
 void ttyresize(int, int);
+void ttyreply(const char *, size_t);
 void ttywrite(const char *, size_t, int);
 
 void resettitle(void);
@@ -568,6 +565,9 @@ extern float alphaUnfocused;
 #endif // ALPHA_FOCUS_HIGHLIGHT_PATCH
 #endif // ALPHA_PATCH
 
+#if KITTY_GRAPHICS_PATCH
+extern size_t kitty_graphics_max_bytes;
+#endif // KITTY_GRAPHICS_PATCH
 extern DC dc;
 extern XWindow xw;
 extern XSelection xsel;
