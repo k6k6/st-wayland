@@ -1100,6 +1100,104 @@ static void test_animations(void)
 	teardown_fb();
 }
 
+static void test_cursor_on_placeholder_row(void)
+{
+	/* Regression: drawcursor() must not repaint a row already completed by
+	 * xdrawline_pass(..., PASS_FG), and must preserve placeholder handling
+	 * when the block cursor lands directly on a placeholder cell. */
+	ShmBuffer dummy = {0};
+	setup_term(6, 4, 8, 8);
+	setup_fb();
+	curbuf = &dummy;
+	#if LIGATURES_PATCH
+	restoredrowcap = term.row;
+	restoredrows = calloc((size_t)restoredrowcap, sizeof(*restoredrows));
+	assert(restoredrows);
+	#elif KITTY_GRAPHICS_PATCH
+	kgr_restoredrowcap = term.row;
+	kgr_restoredrows = calloc((size_t)kgr_restoredrowcap, sizeof(*kgr_restoredrows));
+	assert(kgr_restoredrows);
+	#endif
+
+	unsigned char red[2 * 2 * 4] = {
+		255, 0, 0, 255,  255, 0, 0, 255,
+		255, 0, 0, 255,  255, 0, 0, 255,
+	};
+	send_apc_payload("a=T,i=110,p=1,U=1,f=32,s=2,v=2,c=2,r=2,q=2", red, sizeof(red));
+	term.line[0][0] = (Glyph){ .u = ' ', .mode = ATTR_SET, .fg = defaultfg, .bg = defaultbg };
+	for (int r = 0; r < 2; r++) {
+		for (int c = 0; c < 2; c++) {
+			term.line[r][2 + c] = (Glyph){
+				.u = KPH_PACK(r + 1, c + 1, 0, 2),
+				.mode = ATTR_SET | ATTR_KITTY_PLACEHOLDER,
+				.fg = 110,
+				.bg = defaultbg,
+				.ul = (UC_INDEX << 28) | 1u,
+			};
+		}
+	}
+
+	/* Run the 3-pass pipeline from st.c:draw() */
+	for (int y = 0; y < 2; y++)
+		xdrawline_pass(term.line[y], 0, y, term.col, PASS_BG_DEFAULT);
+	for (int y = 0; y < 2; y++)
+		xdrawline_pass(term.line[y], 0, y, term.col, PASS_BG_NONDEFAULT);
+	xdrawkittyimages(KGR_LAYER_BELOW_TEXT);
+	for (int y = 0; y < 2; y++)
+		xdrawline_pass(term.line[y], 0, y, term.col, PASS_FG);
+
+	win.mode = MODE_VISIBLE | MODE_FOCUSED;
+	win.cursor = 2; /* steady block */
+	xdrawcursor(0, 0, term.line[0][0], 0, 0, term.line[0][0]
+		#if LIGATURES_PATCH
+		, term.line[0], term.col
+		#endif
+	);
+	/* Placeholder pixels on row 0 must remain red (no blank horizontal stripe). */
+	assert(getpx(xw.pix, 2 * 8 + 2, 2) == 0xffff0000u);
+	assert(getpx(xw.pix, 3 * 8 + 2, 2) == 0xffff0000u);
+
+	/* Move block cursor directly onto placeholder cell (2, 0) on the next frame. */
+	for (int y = 0; y < 2; y++)
+		xdrawline_pass(term.line[y], 0, y, term.col, PASS_BG_DEFAULT);
+	for (int y = 0; y < 2; y++)
+		xdrawline_pass(term.line[y], 0, y, term.col, PASS_BG_NONDEFAULT);
+	xdrawkittyimages(KGR_LAYER_BELOW_TEXT);
+	for (int y = 0; y < 2; y++)
+		xdrawline_pass(term.line[y], 0, y, term.col, PASS_FG);
+	xdrawcursor(2, 0, term.line[0][2], 0, 0, term.line[0][0]
+		#if LIGATURES_PATCH
+		, term.line[0], term.col
+		#endif
+	);
+	/* Cursor cell uses defaultcs (not image id fg=110), neighbor stays red. */
+	assert(getpx(xw.pix, 2 * 8 + 2, 2) == dc.col[defaultcs].pixel);
+	assert(getpx(xw.pix, 3 * 8 + 2, 2) == 0xffff0000u);
+
+	/* Replacing an image with the same id while it has a virtual placement
+	 * must dirty the placeholder rows. */
+	memset(term.dirty, 0, (size_t)term.row * sizeof(*term.dirty));
+	unsigned char blue[2 * 2 * 4] = {
+		0, 0, 255, 255,  0, 0, 255, 255,
+		0, 0, 255, 255,  0, 0, 255, 255,
+	};
+	send_apc_payload("a=t,i=110,f=32,s=2,v=2,q=2", blue, sizeof(blue));
+	assert(term.dirty[0] == DIRTY_FULL);
+	assert(term.dirty[1] == DIRTY_FULL);
+
+	curbuf = NULL;
+	#if LIGATURES_PATCH
+	free(restoredrows);
+	restoredrows = NULL;
+	restoredrowcap = 0;
+	#elif KITTY_GRAPHICS_PATCH
+	free(kgr_restoredrows);
+	kgr_restoredrows = NULL;
+	kgr_restoredrowcap = 0;
+	#endif
+	teardown_fb();
+}
+
 #endif /* KITTY_GRAPHICS_PATCH */
 
 int main(void)
@@ -1113,6 +1211,7 @@ int main(void)
 	test_cursor_and_deletions();
 	test_zindex_layers();
 	test_unicode_placeholders();
+	test_cursor_on_placeholder_row();
 	test_yazi_tiled_placements();
 	test_indexed_color();
 	test_relative_placements();

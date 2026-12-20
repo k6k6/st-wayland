@@ -273,6 +273,11 @@ static void paintprepare(void);
 /* A full line drawn in this frame has already restored the previous cursor. */
 static Line *restoredrows;
 static int restoredrowcap;
+#elif KITTY_GRAPHICS_PATCH
+/* Rows completed by xdrawline_pass(..., PASS_FG) already restored the cursor
+ * and composited below-text images; drawcursor() must not repaint them. */
+static Line *kgr_restoredrows;
+static int kgr_restoredrowcap;
 #endif
 static int wlevents;          /* incremented whenever an event of interest arrived */
 static int ttystarted;        /* the pty exists; cresize may call ttyresize */
@@ -849,6 +854,13 @@ startframe(void)
 	}
 	if (restoredrowcap)
 		memset(restoredrows, 0, restoredrowcap * sizeof(*restoredrows));
+	#elif KITTY_GRAPHICS_PATCH
+	if (kgr_restoredrowcap < term.row) {
+		kgr_restoredrowcap = term.row;
+		kgr_restoredrows = xrealloc(kgr_restoredrows, kgr_restoredrowcap * sizeof(*kgr_restoredrows));
+	}
+	if (kgr_restoredrowcap)
+		memset(kgr_restoredrows, 0, kgr_restoredrowcap * sizeof(*kgr_restoredrows));
 	#endif
 
 	curbuf = b;
@@ -4750,6 +4762,9 @@ xdrawglyph(Glyph g, int x, int y)
 	#if LIGATURES_PATCH
 	if (curbuf && restoredrows && BETWEEN(y, 0, restoredrowcap - 1))
 		restoredrows[y] = NULL;
+	#elif KITTY_GRAPHICS_PATCH
+	if (curbuf && kgr_restoredrows && BETWEEN(y, 0, kgr_restoredrowcap - 1))
+		kgr_restoredrows[y] = NULL;
 	#endif
 	numspecs = xmakeglyphfontspecs(specs, &g, 1, x, y);
 	xdrawglyphfontspecs(specs, g, numspecs, x, y
@@ -4781,10 +4796,15 @@ drawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og)
 	/* A glyph may extend into its neighbour even without shaping. Restoring
 	 * just the cursor cell can erase that neighbour or blend it twice. */
 	#if REFLOW_PATCH || SCROLLBACK_PATCH
-	xdrawline(TLINE(oy), 0, oy, term.col);
+	Line oline = TLINE(oy);
 	#else
-	xdrawline(term.line[oy], 0, oy, term.col);
+	Line oline = term.line[oy];
 	#endif
+	#if KITTY_GRAPHICS_PATCH
+	if (!curbuf || !kgr_restoredrows || !BETWEEN(oy, 0, kgr_restoredrowcap - 1) ||
+	    kgr_restoredrows[oy] != oline)
+	#endif
+		xdrawline(oline, 0, oy, term.col);
 	#endif // LIGATURES_PATCH
 
 	#if HIDE_TERMINAL_CURSOR_PATCH
@@ -4798,6 +4818,9 @@ drawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og)
 	#if LIGATURES_PATCH
 	if (curbuf && restoredrows && BETWEEN(cy, 0, restoredrowcap - 1))
 		restoredrows[cy] = NULL;
+	#elif KITTY_GRAPHICS_PATCH
+	if (curbuf && kgr_restoredrows && BETWEEN(cy, 0, kgr_restoredrowcap - 1))
+		kgr_restoredrows[cy] = NULL;
 	#endif
 
 	/*
@@ -4810,6 +4833,9 @@ drawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og)
 	#if DYNAMIC_CURSOR_COLOR_PATCH
 	|ATTR_REVERSE
 	#endif // DYNAMIC_CURSOR_COLOR_PATCH
+	#if KITTY_GRAPHICS_PATCH
+	|ATTR_KITTY_PLACEHOLDER
+	#endif // KITTY_GRAPHICS_PATCH
 	#if KEYBOARDSELECT_PATCH && REFLOW_PATCH
 	|ATTR_HIGHLIGHT
 	#endif // KEYBOARDSELECT_PATCH
@@ -4846,9 +4872,17 @@ drawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og)
 			g.bg = defaultrcs;
 		} else {
 			#if DYNAMIC_CURSOR_COLOR_PATCH
-			unsigned int tmpcol = g.bg;
-			g.bg = g.fg;
-			g.fg = tmpcol;
+			#if KITTY_GRAPHICS_PATCH
+			if (g.mode & ATTR_KITTY_PLACEHOLDER) {
+				g.fg = defaultbg;
+				g.bg = defaultcs;
+			} else
+			#endif // KITTY_GRAPHICS_PATCH
+			{
+				unsigned int tmpcol = g.bg;
+				g.bg = g.fg;
+				g.fg = tmpcol;
+			}
 			#else
 			g.fg = defaultbg;
 			g.bg = defaultcs;
@@ -5161,6 +5195,9 @@ xdrawmulticursors(int cx, int cy)
 			#if LIGATURES_PATCH
 			if (curbuf && restoredrows && BETWEEN(y, 0, restoredrowcap - 1))
 				restoredrows[y] = NULL;
+			#elif KITTY_GRAPHICS_PATCH
+			if (curbuf && kgr_restoredrows && BETWEEN(y, 0, kgr_restoredrowcap - 1))
+				kgr_restoredrows[y] = NULL;
 			#endif // LIGATURES_PATCH
 
 			if (IS_SET(MODE_FOCUSED)) {
@@ -5991,6 +6028,15 @@ xdrawline_pass(Line line, int x1, int y1, int x2, int pass)
 	kgr_draw_pass = pass;
 	drawline(line, x1, y1, x2);
 	kgr_draw_pass = saved;
+	if (pass == PASS_FG && curbuf && x1 == 0 && x2 == term.col) {
+		#if LIGATURES_PATCH
+		if (restoredrows && BETWEEN(y1, 0, restoredrowcap - 1))
+			restoredrows[y1] = line;
+		#elif KITTY_GRAPHICS_PATCH
+		if (kgr_restoredrows && BETWEEN(y1, 0, kgr_restoredrowcap - 1))
+			kgr_restoredrows[y1] = line;
+		#endif
+	}
 }
 
 void

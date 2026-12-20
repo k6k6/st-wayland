@@ -238,14 +238,22 @@ kgr_free_placement_scaled(KittyPlacement *p)
 static int kgr_is_placement_visible(const KittyPlacement *p);
 static void kgr_unlink_image(KittyGraphics *g, KittyImage *im);
 static KittyImage *kgr_find_image_by_seq(KittyGraphics *g, uint64_t seq);
+static int kgr_row_has_placeholder(int y);
 static int kgr_in_reflow = 0;
 
 static void
 kgr_dirty_placement_rows(KittyGraphics *g, const KittyPlacement *p)
 {
 	int px, py;
-	if (kgr_in_reflow || g != term.kgr || !term.dirty || p->is_virtual)
+	if (kgr_in_reflow || g != term.kgr || !term.dirty)
 		return;
+	if (p->is_virtual) {
+		for (int y = 0; y < term.row; y++) {
+			if (kgr_row_has_placeholder(y))
+				term.dirty[y] = DIRTY_FULL;
+		}
+		return;
+	}
 	if (!kgr_resolve_placement_pos(g, p, &px, &py, NULL))
 		return;
 	{
