@@ -18,7 +18,7 @@ isvalidurlchar(Rune u)
 	static char urlchars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 		"abcdefghijklmnopqrstuvwxyz"
 		"0123456789-._~:/?#@!$&'*+,;=%";
-	return u < 128 && strchr(urlchars, (int)u) != NULL;
+	return u > 0 && u < 128 && strchr(urlchars, (int)u) != NULL;
 }
 
 /* find the end of the wrapped line */

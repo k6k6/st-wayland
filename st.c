@@ -38,7 +38,7 @@
 #define UTF_INVALID   0xFFFD
 #define UTF_SIZ       4
 #define ESC_BUF_SIZ   2048
-#define ESC_ARG_SIZ   16
+#define ESC_ARG_SIZ   32
 #define CAR_PER_ARG   6
 #define STR_BUF_SIZ   (128*UTF_SIZ)
 #define STR_ARG_SIZ   ESC_ARG_SIZ
@@ -681,6 +681,7 @@ getsel(void)
 			#endif // SCROLLBACK_PATCH
 			lastx = (sel.ne.y == y) ? sel.ne.x : term.col-1;
 		}
+		const Glyph *first = gp;
 
 		#if SCROLLBACK_PATCH
 		last = &TLINE(y)[MIN(lastx, linelen-1)];
@@ -711,7 +712,7 @@ getsel(void)
 		 * FIXME: Fix the computer world.
 		 */
 		if ((y < sel.ne.y || lastx >= linelen)
-		    && (!(last->mode & ATTR_WRAP) || sel.type == SEL_RECTANGULAR))
+		    && (last < first || !(last->mode & ATTR_WRAP) || sel.type == SEL_RECTANGULAR))
 			*ptr++ = '\n';
 	}
 	*ptr = 0;
@@ -912,10 +913,12 @@ ttynew(const char *line, char *cmd, const char *out, char **args)
 		#if EXTERNALPIPEIN_PATCH && EXTERNALPIPE_PATCH
 		csdfd = s;
 		cmdfd = m;
+		fcntl(csdfd, F_SETFD, FD_CLOEXEC);
 		#else
 		close(s);
 		cmdfd = m;
 		#endif // EXTERNALPIPEIN_PATCH
+		fcntl(cmdfd, F_SETFD, FD_CLOEXEC);
 		memset(&sa, 0, sizeof(sa));
 		sigemptyset(&sa.sa_mask);
 		sa.sa_handler = sigchld;
@@ -924,6 +927,12 @@ ttynew(const char *line, char *cmd, const char *out, char **args)
 	}
 	return cmdfd;
 }
+
+static struct {
+	char *buf;
+	size_t len, cap;
+} ttyq;
+static int in_ttyread, in_ttyflush;
 
 size_t
 ttyread(void)
@@ -950,11 +959,25 @@ ttyread(void)
 		#else
 		buflen += ret;
 		#endif // SYNC_PATCH
+		in_ttyread = 1;
 		written = twrite(buf, buflen, 0);
 		buflen -= written;
 		/* keep any incomplete UTF-8 byte sequence for the next call */
 		if (buflen > 0)
 			memmove(buf, buf + written, buflen);
+		in_ttyread = 0;
+		if (!in_ttyflush && ttyq.len > 0) {
+			in_ttyflush = 1;
+			while (ttyq.len > 0) {
+				char *tmp = ttyq.buf;
+				size_t tlen = ttyq.len;
+				ttyq.buf = NULL;
+				ttyq.len = ttyq.cap = 0;
+				ttywriteraw(tmp, tlen);
+				free(tmp);
+			}
+			in_ttyflush = 0;
+		}
 		return ret;
 	}
 }
@@ -1002,6 +1025,21 @@ ttywriteraw(const char *s, size_t n)
 	fd_set wfd, rfd;
 	ssize_t r;
 	size_t lim = 256;
+
+	if (in_ttyread) {
+		if (n > 0 && n <= 1024 * 1024 && ttyq.len <= 1024 * 1024 - n) {
+			if (ttyq.len + n > ttyq.cap) {
+				size_t ncap = ttyq.cap ? ttyq.cap * 2 : 1024;
+				while (ncap < ttyq.len + n)
+					ncap *= 2;
+				ttyq.buf = xrealloc(ttyq.buf, ncap);
+				ttyq.cap = ncap;
+			}
+			memcpy(ttyq.buf + ttyq.len, s, n);
+			ttyq.len += n;
+		}
+		return;
+	}
 
 	/*
 	 * Remember that we are using a pty, which might be a modem line.
@@ -1079,8 +1117,13 @@ tattrset(int attr)
 	int i, j;
 
 	for (i = 0; i < term.row; i++) {
+		#if SCROLLBACK_PATCH || REFLOW_PATCH
+		const Glyph *line = TLINE(i);
+		#else
+		const Glyph *line = term.line[i];
+		#endif
 		for (j = 0; j < term.col; j++) {
-			if (term.line[i][j].mode & attr)
+			if (line[j].mode & attr)
 				return 1;
 		}
 	}
@@ -1529,6 +1572,11 @@ readcolonargs(char **p, int cursor, int params[][CAR_PER_ARG], int *nparams)
 	char *np;
 	long int v;
 
+	if (**p != ':') {
+		nparams[cursor] = 0;
+		return;
+	}
+
 	for (i = 0; i < CAR_PER_ARG; i++)
 		params[cursor][i] = -1;
 
@@ -1566,7 +1614,7 @@ csiparse(void)
 		v = csiarg(p, &np);
 		if (np == p)
 			v = 0;
-		if (v == LONG_MAX || v == LONG_MIN)
+		if (v > INT_MAX || v < INT_MIN)
 			v = -1;
 		csiescseq.arg[csiescseq.narg++] = v;
 		p = np;
@@ -1574,6 +1622,11 @@ csiparse(void)
 		if (*p != ';' || csiescseq.narg == ESC_ARG_SIZ)
 			break;
 		p++;
+	}
+	if (csiescseq.narg == ESC_ARG_SIZ && *p == ';') {
+		while (p < csiescseq.buf + csiescseq.len &&
+		       BETWEEN((unsigned char)*p, 0x30, 0x3f))
+			p++;
 	}
 	csiescseq.mode[0] = *p++;
 	csiescseq.mode[1] = (p < csiescseq.buf+csiescseq.len) ? *p : '\0';
@@ -1632,9 +1685,11 @@ tsetchar(Rune u, const Glyph *attr, int x, int y)
 			term.line[y][x+1].mode &= ~ATTR_WDUMMY;
 		}
 	} else if (term.line[y][x].mode & ATTR_WDUMMY) {
-		left--;
-		term.line[y][x-1].u = ' ';
-		term.line[y][x-1].mode &= ~ATTR_WIDE;
+		if (x > 0) {
+			left--;
+			term.line[y][x-1].u = ' ';
+			term.line[y][x-1].mode &= ~ATTR_WIDE;
+		}
 	}
 
 	tdirtcols(y, left, right);
@@ -1768,6 +1823,9 @@ tdefcolor(const int *attr, int *npar, int l)
 	int32_t idx = -1;
 	uint r, g, b;
 
+	if (*npar + 1 >= l)
+		return -1;
+
 	switch (attr[*npar + 1]) {
 	case 2: /* direct color in RGB space */
 		if (*npar + 4 >= l) {
@@ -1890,11 +1948,9 @@ tsetattr(const int *attr, int l)
 				if (style == 0) {
 					UL_SET_STYLE(term.c.attr.ul, 0);
 					term.c.attr.mode &= ~ATTR_UNDERLINE;
-					term.c.attr.mode ^= ATTR_DIRTYUNDERLINE;
 				} else if (style == -1 || BETWEEN(style, 1, 5)) {
 					UL_SET_STYLE(term.c.attr.ul, style);
 					term.c.attr.mode |= ATTR_UNDERLINE;
-					term.c.attr.mode ^= ATTR_DIRTYUNDERLINE;
 				}
 				#else
 				if (style == 0)
@@ -1977,12 +2033,10 @@ tsetattr(const int *attr, int l)
 					UL_SET_COLOR(term.c.attr.ul, UC_RGB, idx & 0xffffff);
 				else
 					UL_SET_COLOR(term.c.attr.ul, UC_INDEX, idx & 0xff);
-				term.c.attr.mode ^= ATTR_DIRTYUNDERLINE;
 			}
 			break;
 		case 59:
 			UL_SET_COLOR(term.c.attr.ul, UC_NONE, 0);
-			term.c.attr.mode ^= ATTR_DIRTYUNDERLINE;
 			break;
 		#else
 		case 58:
@@ -2112,7 +2166,9 @@ tsetmode(int priv, int set, const int *args, int narg)
 			case 1049: /* swap screen & set/restore cursor as xterm */
 				if (!allowaltscreen)
 					break;
+				#if !REFLOW_PATCH
 				tcursor((set) ? CURSOR_SAVE : CURSOR_LOAD);
+				#endif // !REFLOW_PATCH
 				/* FALLTHROUGH */
 			case 47: /* swap screen buffer */
 			case 1047: /* swap screen buffer */
@@ -2268,7 +2324,7 @@ csihandle(void)
 		break;
 	case 'c': /* DA -- Device Attributes */
 		if (csiescseq.arg[0] == 0)
-			ttywrite(vtiden, strlen(vtiden), 0);
+			ttyreply(vtiden, strlen(vtiden));
 		break;
 	case 'b': /* REP -- if last char is printable print it <n> more times */
 		LIMIT(csiescseq.arg[0], 1, 65535);
@@ -2502,12 +2558,17 @@ csihandle(void)
 		if (csiescseq.arg[0] < 0)
 			return;
 		DEFAULT(csiescseq.arg[0], 1);
-		x = MIN(term.c.x + csiescseq.arg[0], term.col) - 1;
+		x = (csiescseq.arg[0] >= term.col - term.c.x)
+			? term.col - 1 : term.c.x + csiescseq.arg[0] - 1;
 		tclearregion(term.c.x, term.c.y, x, term.c.y, 1);
 		#else
+		if (csiescseq.arg[0] < 0)
+			return;
 		DEFAULT(csiescseq.arg[0], 1);
 		tclearregion(term.c.x, term.c.y,
-				term.c.x + csiescseq.arg[0] - 1, term.c.y);
+				(csiescseq.arg[0] >= term.col - term.c.x)
+				? term.col - 1 : term.c.x + csiescseq.arg[0] - 1,
+				term.c.y);
 		#endif // REFLOW_PATCH
 		break;
 	case 'P': /* DCH -- Delete <n> char */
@@ -2531,12 +2592,12 @@ csihandle(void)
 	case 'n': /* DSR -- Device Status Report */
 		switch (csiescseq.arg[0]) {
 		case 5: /* Status Report "OK" `0n` */
-			ttywrite("\033[0n", sizeof("\033[0n") - 1, 0);
+			ttyreply("\033[0n", sizeof("\033[0n") - 1);
 			break;
 		case 6: /* Report Cursor Position (CPR) "<row>;<column>R" */
 			len = snprintf(buffer, sizeof(buffer), "\033[%i;%iR",
 			               term.c.y+1, term.c.x+1);
-			ttywrite(buffer, len, 0);
+			ttyreply(buffer, len);
 			break;
 		default:
 			goto unknown;
@@ -2580,7 +2641,7 @@ csihandle(void)
 				}
 				len = snprintf(buffer, sizeof(buffer), "\033[%d;%d$y", mode, pm);
 			}
-			ttywrite(buffer, len, 0);
+			ttyreply(buffer, len);
 			break;
 		}
 		goto unknown;
@@ -2604,15 +2665,15 @@ csihandle(void)
 				goto unknown;
 			n = snprintf(buffer, sizeof buffer, "\033[4;%d;%dt",
 			             term.row * win.ch, term.col * win.cw);
-			ttywrite(buffer, n, 0);
+			ttyreply(buffer, n);
 			break;
 		case 16: /* character cell size in pixels */
 			n = snprintf(buffer, sizeof buffer, "\033[6;%d;%dt", win.ch, win.cw);
-			ttywrite(buffer, n, 0);
+			ttyreply(buffer, n);
 			break;
 		case 18: /* size of the text area in characters */
 			n = snprintf(buffer, sizeof buffer, "\033[8;%d;%dt", term.row, term.col);
-			ttywrite(buffer, n, 0);
+			ttyreply(buffer, n);
 			break;
 		#if CSI_22_23_PATCH
 		case 22: /* pust current title on stack */
@@ -2650,7 +2711,7 @@ csihandle(void)
 				goto unknown;
 			n = snprintf(buffer, sizeof buffer, "\033[?%du",
 					tkittykbdflags());
-			ttywrite(buffer, n, 0);
+			ttyreply(buffer, n);
 			#else
 			goto unknown;
 			#endif // KITTY_KEYBOARD_PATCH
@@ -2664,12 +2725,12 @@ csihandle(void)
 		if ((csiescseq.len == 2 && csiescseq.buf[1] == 'c') ||
 		    (csiescseq.len == 3 && csiescseq.buf[1] == '0' && csiescseq.buf[2] == 'c')) {
 			/* DA2 -- Secondary Device Attributes */
-			ttywrite("\033[>0;0;0c", 9, 0);
+			ttyreply("\033[>0;0;0c", 9);
 		} else if ((csiescseq.len == 2 && csiescseq.buf[1] == 'q') ||
 		           (csiescseq.len == 3 && csiescseq.buf[1] == '0' && csiescseq.buf[2] == 'q')) {
 			/* XTVERSION -- Report terminal name and version */
 			n = snprintf(buffer, sizeof buffer, "\033P>|st-wayland(" VERSION ")\033\\");
-			ttywrite(buffer, n, 0);
+			ttyreply(buffer, n);
 		} else {
 			goto unknown;
 		}
@@ -2738,7 +2799,7 @@ osc_color_response(int num, int index, int is_osc4)
 		        n < 0 ? "snprintf failed" : "truncation occurred",
 		        is_osc4 ? "osc4" : "osc");
 	} else {
-		ttywrite(buf, n, 1);
+		ttyreply(buf, n);
 	}
 }
 
@@ -2791,7 +2852,7 @@ strhandle(void)
 				#endif // CSI_22_23_PATCH
 			return;
 		case 52: /* manipulate selection data */
-			if (narg > 2 && allowwindowops) {
+			if (narg > 2 && allowwindowops && strcmp(strescseq.args[2], "?") != 0) {
 				dec = base64dec(strescseq.args[2]);
 				if (dec) {
 					xsetsel(dec);
@@ -2839,6 +2900,7 @@ strhandle(void)
 			} else if (xsetcolorname(j, p)) {
 				if (par == 104 && narg <= 1) {
 					xloadcols();
+					tfulldirt();
 					return; /* color reset without parameter */
 				}
 				fprintf(stderr, "erresc: invalid color j=%d, p=%s\n",
@@ -3215,7 +3277,7 @@ tcontrolcode(uchar ascii)
 	case 0x99:   /* TODO: SGCI */
 		break;
 	case 0x9a:   /* DECID -- Identify Terminal */
-		ttywrite(vtiden, strlen(vtiden), 0);
+		ttyreply(vtiden, strlen(vtiden));
 		break;
 	case 0x9b:   /* TODO: CSI */
 	case 0x9c:   /* TODO: ST */
@@ -3293,7 +3355,7 @@ eschandle(uchar ascii)
 		}
 		break;
 	case 'Z': /* DECID -- Identify Terminal */
-		ttywrite(vtiden, strlen(vtiden), 0);
+		ttyreply(vtiden, strlen(vtiden));
 		break;
 	case 'c': /* RIS -- Reset to initial state */
 		treset();
@@ -3486,22 +3548,18 @@ tputc(Rune u)
 		}
 
 		if (strescseq.len+len >= strescseq.siz) {
-			/*
-			 * Here is a bug in terminals. If the user never sends
-			 * some code to stop the str or esc command, then st
-			 * will stop responding. But this is better than
-			 * silently failing with unknown characters. At least
-			 * then users will report back.
-			 *
-			 * In the case users ever get fixed, here is the code:
-			 */
-			/*
-			 * term.esc = 0;
-			 * strhandle();
-			 */
-			if (strescseq.siz > (SIZE_MAX - UTF_SIZ) / 2)
+			#if KITTY_GRAPHICS_PATCH
+			size_t max_str = (strescseq.type == '_')
+				? (128u * 1024u * 1024u) : (4u * 1024u * 1024u);
+			#else
+			size_t max_str = 4u * 1024u * 1024u;
+			#endif
+			if (strescseq.len + len >= max_str)
 				return;
-			strescseq.siz *= 2;
+			if (strescseq.siz > max_str / 2)
+				strescseq.siz = max_str;
+			else
+				strescseq.siz *= 2;
 			strescseq.buf = xrealloc(strescseq.buf, strescseq.siz);
 		}
 
@@ -3846,9 +3904,9 @@ draw(void)
 	/* adjust cursor position */
 	LIMIT(term.ocx, 0, term.col-1);
 	LIMIT(term.ocy, 0, term.row-1);
-	if (term.line[term.ocy][term.ocx].mode & ATTR_WDUMMY)
+	if (term.ocx > 0 && (term.line[term.ocy][term.ocx].mode & ATTR_WDUMMY))
 		term.ocx--;
-	if (term.line[term.c.y][cx].mode & ATTR_WDUMMY)
+	if (cx > 0 && (term.line[term.c.y][cx].mode & ATTR_WDUMMY))
 		cx--;
 
 	#if KITTY_GRAPHICS_PATCH

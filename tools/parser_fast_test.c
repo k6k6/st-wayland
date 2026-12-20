@@ -515,6 +515,55 @@ static void regressions(void)
 	#endif
 	feed("\033[0m");
 	feed("\033c");
+
+	/* Wide char + DCH (CSI 1 P): must never leave ATTR_WDUMMY at col 0. */
+	feed("\033c\xe4\xb8\xad\r\033[1PX");
+	assert(!(term.line[0][0].mode & ATTR_WDUMMY));
+	assert(term.line[0][0].u == 'X');
+
+	/* Trailing SGR 38 with no subparams at arg index 15 must not read OOB. */
+	feed("\033c\033[0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;38mZ");
+	assert(term.line[0][0].u == 'Z');
+
+	/* Adjacent undercurl style + color changes must compare unequal. */
+	#if UNDERCURL_PATCH
+	feed("\033c\033[4:3m\033[58:5:1mA\033[4:2m\033[58:5:2mB");
+	assert(ATTRCMP(term.line[0][0], term.line[0][1]));
+	#if REFLOW_PATCH
+	tclearglyph(&term.line[0][0], 0);
+	assert(term.line[0][0].ul == 0);
+	#endif
+	/* Non-underlined cells with stale ul metadata after SGR 24 compare equal. */
+	feed("\033c\033[4:3;58:5:1;24mA\033[0mB");
+	assert(!ATTRCMP(term.line[0][0], term.line[0][1]));
+	#endif
+	/* INT_MAX ECH/DCH/ICH must not overflow signed arithmetic. */
+	feed("\033cABC\r\033[C\033[2147483647X\033[2147483647P\033[2147483647@");
+	assert(term.line[0][0].u == 'A');
+
+	/* >16-arg SGR (fg+bg+ul RGB) must parse completely without dropping. */
+	feed("\033c\033[1;2;3;4;5;7;9;38;2;1;2;3;48;2;4;5;6;58;2;7;8;9mX");
+	assert(term.line[0][0].u == 'X');
+	assert(term.line[0][0].fg == TRUECOLOR(1, 2, 3));
+	assert(term.line[0][0].bg == TRUECOLOR(4, 5, 6));
+	#if UNDERCURL_PATCH
+	assert(UL_CTYPE(term.line[0][0].ul) == UC_RGB);
+	assert(UL_RGB(term.line[0][0].ul) == 0x070809);
+	#endif
+
+	/* CSI ? 1049 h/l must save and restore primary cursor position and attrs. */
+	feed("\033c\033[2;5H\033[1;31m!\033[?1049h\033[1;1H?\033[0m\033[?1049l");
+	assert(term.c.x == 5 && term.c.y == 1);
+	assert((term.c.attr.mode & ATTR_BOLD) && term.c.attr.fg == 1);
+
+	/* OSC 52 query must not corrupt clipboard, and OSC 104 must dirty rows. */
+	feed("\033c\033]52;c;?\007");
+	memset(term.dirty, 0, (size_t)term.row * sizeof(*term.dirty));
+	feed("\033]104\007");
+	for (int y = 0; y < term.row; y++)
+		assert(term.dirty[y]);
+
+	feed("\033[0m\033c");
 }
 #endif
 

@@ -8,8 +8,7 @@ externalpipe(const Arg *arg)
 	int to[2];
 	char buf[UTF_SIZ];
 	void (*oldsigpipe)(int);
-	Glyph *bp, *end;
-	int lastpos, n, newline;
+	int n, newline;
 
 	if (pipe(to) == -1)
 		return;
@@ -31,7 +30,7 @@ externalpipe(const Arg *arg)
 		execvp(((char **)arg->v)[0], (char **)arg->v);
 		fprintf(stderr, "st: execvp %s\n", ((char **)arg->v)[0]);
 		perror("failed");
-		exit(0);
+		_exit(1);
 	}
 
 	close(to[0]);
@@ -39,20 +38,37 @@ externalpipe(const Arg *arg)
 	oldsigpipe = signal(SIGPIPE, SIG_IGN);
 	newline = 0;
 	for (n = 0; n < term.row; n++) {
-		bp = term.line[n];
-		#if REFLOW_PATCH
-		lastpos = MIN(tlinelen(TLINE(n)) + 1, term.col) - 1;
+		Line line;
+		int x, len, err = 0;
+		#if REFLOW_PATCH || SCROLLBACK_PATCH
+		line = TLINE(n);
 		#else
-		lastpos = MIN(tlinelen(n) + 1, term.col) - 1;
+		line = term.line[n];
+		#endif
+		#if REFLOW_PATCH
+		len = tlinelen(line);
+		#else
+		len = tlinelen(n);
 		#endif // REFLOW_PATCH
-		if (lastpos < 0)
-			break;
-		end = &bp[lastpos + 1];
-		for (; bp < end; ++bp)
-			if (xwrite(to[1], buf, utf8encode(bp->u, buf)) < 0)
+		for (x = 0; x < len; x++) {
+			Rune u = line[x].u;
+			if (line[x].mode & ATTR_WDUMMY)
+				continue;
+			#if KITTY_GRAPHICS_PATCH
+			if (line[x].mode & ATTR_KITTY_PLACEHOLDER)
+				u = KGR_PLACEHOLDER_CHAR;
+			#endif
+			if (xwrite(to[1], buf, utf8encode(u, buf)) < 0) {
+				err = 1;
 				break;
-		if ((newline = term.line[n][lastpos].mode & ATTR_WRAP))
+			}
+		}
+		if (err)
+			break;
+		if (len > 0 && (line[len - 1].mode & ATTR_WRAP)) {
+			newline = 1;
 			continue;
+		}
 		if (xwrite(to[1], "\n", 1) < 0)
 			break;
 		newline = 0;

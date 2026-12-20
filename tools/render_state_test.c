@@ -24,6 +24,7 @@ static int test_buffer_listener(struct wl_buffer *, const struct wl_buffer_liste
 static void test_destroy_buffer(struct wl_buffer *);
 #define wl_surface_attach test_attach
 #define wl_surface_damage_buffer test_damage
+#define wl_surface_damage test_damage
 #define wl_surface_frame test_frame
 #define wl_callback_add_listener test_listener
 #define wl_callback_destroy test_destroy_callback

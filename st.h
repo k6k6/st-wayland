@@ -80,13 +80,19 @@ enum mouse_button {
 #define DIVCEIL(n, d)		(((n) + ((d) - 1)) / (d))
 #define DEFAULT(a, b)		(a) = (a) ? (a) : (b)
 #define LIMIT(x, a, b)		(x) = (x) < (a) ? (a) : (x) > (b) ? (b) : (x)
+#if UNDERCURL_PATCH
+#define ATTRCMP_UL(a, b)	((((a).mode | (b).mode) & ATTR_UNDERLINE) && (a).ul != (b).ul)
+#else
+#define ATTRCMP_UL(a, b)	0
+#endif // UNDERCURL_PATCH
 #if LIGATURES_PATCH
 #define ATTRCMP(a, b)		(((a).mode & (~ATTR_WRAP) & (~ATTR_LIGA)) != ((b).mode & (~ATTR_WRAP) & (~ATTR_LIGA)) || \
 				(a).fg != (b).fg || \
-				(a).bg != (b).bg)
+				(a).bg != (b).bg || \
+				ATTRCMP_UL(a, b))
 #else
 #define ATTRCMP(a, b)		((a).mode != (b).mode || (a).fg != (b).fg || \
-				(a).bg != (b).bg)
+				(a).bg != (b).bg || ATTRCMP_UL(a, b))
 #endif // LIGATURES_PATCH
 #define TIMEDIFF(t1, t2)	((t1.tv_sec-t2.tv_sec)*1000 + \
 				(t1.tv_nsec-t2.tv_nsec)/1E6)

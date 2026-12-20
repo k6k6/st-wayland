@@ -225,12 +225,19 @@ kgr_chunk_reset(KittyGraphics *g)
 }
 
 static void
-kgr_free_placement_scaled(KittyPlacement *p)
+kgr_free_placement_scaled(KittyGraphics *g, KittyPlacement *p)
 {
 	if (p->scaled) {
 		pixman_image_unref(p->scaled);
 		p->scaled = NULL;
 	}
+	if (g && p->scaled_bytes > 0) {
+		if (g->scaled_bytes >= p->scaled_bytes)
+			g->scaled_bytes -= p->scaled_bytes;
+		else
+			g->scaled_bytes = 0;
+	}
+	p->scaled_bytes = 0;
 	p->scaled_w = p->scaled_h = p->scaled_cw = p->scaled_ch = 0;
 	p->scaled_gen = 0;
 }
@@ -286,9 +293,12 @@ kgr_unlink_placement(KittyGraphics *g, KittyPlacement *p)
 		g->placements_tail = p->prev;
 	if (was_relative && g->relative_count > 0)
 		g->relative_count--;
-	if (p->img && p->img->refcount > 0)
+	if (p->img && p->img->refcount > 0) {
 		p->img->refcount--;
-	kgr_free_placement_scaled(p);
+		if (p->img->refcount == 0)
+			p->img->is_drawn = 0;
+	}
+	kgr_free_placement_scaled(g, p);
 	free(p);
 
 	/* Cascade-delete relative children and orphan-free their images if refcount hits 0. */
@@ -480,6 +490,7 @@ kgr_clear(KittyGraphics *g)
 	while (g->images)
 		kgr_unlink_image(g, g->images);
 	g->total_bytes = 0;
+	g->scaled_bytes = 0;
 }
 
 void
@@ -557,7 +568,7 @@ kgr_invalidate_one(KittyGraphics *g)
 		return;
 	for (p = g->placements; p; p = p->next) {
 		int ec, er, dw, dh, px, py;
-		kgr_free_placement_scaled(p);
+		kgr_free_placement_scaled(g, p);
 		kgr_placement_geometry(p, win.cw, win.ch, &ec, &er, &dw, &dh, &px, &py);
 		p->eff_cols = ec;
 		p->eff_rows = er;
@@ -633,7 +644,7 @@ kgr_b64_decode_append(unsigned char **dst, size_t *len, size_t *cap,
 			int c = kgr_b64_val(pend[2]);
 			int d = kgr_b64_val(pend[3]);
 			*npend = 0;
-			if (a < 0 || b < 0 || c == -1 || d == -1)
+			if (a < 0 || b < 0 || c == -1 || d == -1 || (c == -2 && d != -2))
 				return -1;
 			if (*len + 1 > max_out)
 				return -1;
@@ -1072,28 +1083,52 @@ kgr_handle_feature_query(const KgrCmd *cmd)
 }
 
 static int
-kgr_is_safe_temp_path(const char *path)
+kgr_has_dotdot(const char *path)
+{
+	const char *p = path;
+
+	while (*p) {
+		while (*p == '/')
+			p++;
+		if (!*p)
+			break;
+		const char *end = p;
+		while (*end && *end != '/')
+			end++;
+		if (end - p == 2 && p[0] == '.' && p[1] == '.')
+			return 1;
+		p = end;
+	}
+	return 0;
+}
+
+static int
+kgr_in_canonical_dir(const char *resolved, const char *dir)
+{
+	char cdir[PATH_MAX];
+	size_t dlen;
+
+	if (!dir || !dir[0] || !realpath(dir, cdir))
+		return 0;
+	dlen = strlen(cdir);
+	if (dlen <= 1)
+		return 0;
+	return strncmp(resolved, cdir, dlen) == 0 && resolved[dlen] == '/';
+}
+
+static int
+kgr_is_safe_temp_path(const char *path, struct stat *lst_out)
 {
 	struct stat lst;
+	char resolved[PATH_MAX];
 	const char *tmpdir = getenv("TMPDIR");
 	int in_tmp = 0;
 
-	if (!path || !path[0])
+	if (!path || path[0] != '/')
 		return 0;
 	if (!strstr(path, "tty-graphics-protocol"))
 		return 0;
-	if (strncmp(path, "/tmp/", 5) == 0 ||
-	    strncmp(path, "/var/tmp/", 9) == 0 ||
-	    strncmp(path, "/dev/shm/", 9) == 0) {
-		in_tmp = 1;
-	} else if (tmpdir && tmpdir[0] == '/') {
-		size_t tlen = strlen(tmpdir);
-		while (tlen > 1 && tmpdir[tlen - 1] == '/')
-			tlen--;
-		if (strncmp(path, tmpdir, tlen) == 0 && path[tlen] == '/')
-			in_tmp = 1;
-	}
-	if (!in_tmp)
+	if (kgr_has_dotdot(path))
 		return 0;
 	if (lstat(path, &lst) < 0)
 		return 0;
@@ -1101,6 +1136,21 @@ kgr_is_safe_temp_path(const char *path)
 		return 0;
 	if (lst.st_uid != getuid())
 		return 0;
+	if (!realpath(path, resolved))
+		return 0;
+	if (!strstr(resolved, "tty-graphics-protocol"))
+		return 0;
+	if (kgr_in_canonical_dir(resolved, "/tmp") ||
+	    kgr_in_canonical_dir(resolved, "/var/tmp") ||
+	    kgr_in_canonical_dir(resolved, "/dev/shm")) {
+		in_tmp = 1;
+	} else if (tmpdir && tmpdir[0] == '/') {
+		in_tmp = kgr_in_canonical_dir(resolved, tmpdir);
+	}
+	if (!in_tmp)
+		return 0;
+	if (lst_out)
+		*lst_out = lst;
 	return 1;
 }
 
@@ -1174,9 +1224,10 @@ kgr_load_medium(const KgrCmd *cmd, const unsigned char *payload, size_t plen,
 	}
 	if (cmd->medium == 'f' || cmd->medium == 't') {
 		char *path;
+		struct stat lst, fst;
 		int safe_temp = 0;
 		int flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
-		int fd, rc;
+		int fd, rc, fstat_ok = 0;
 
 		if (!plen || memchr(payload, '\0', plen))
 			return "EINVAL:invalid file path";
@@ -1186,8 +1237,9 @@ kgr_load_medium(const KgrCmd *cmd, const unsigned char *payload, size_t plen,
 		memcpy(path, payload, plen);
 		path[plen] = '\0';
 
+		memset(&lst, 0, sizeof(lst));
 		if (cmd->medium == 't') {
-			safe_temp = kgr_is_safe_temp_path(path);
+			safe_temp = kgr_is_safe_temp_path(path, &lst);
 			flags |= O_NOFOLLOW;
 		}
 		fd = open(path, flags);
@@ -1195,9 +1247,13 @@ kgr_load_medium(const KgrCmd *cmd, const unsigned char *payload, size_t plen,
 			free(path);
 			return "ENOENT:could not open file";
 		}
+		if (cmd->medium == 't' && safe_temp)
+			fstat_ok = (fstat(fd, &fst) == 0);
 		rc = kgr_read_fd_slice(fd, cmd->offset, cmd->size, out, out_len, max_bytes);
 		close(fd);
-		if (cmd->medium == 't' && safe_temp)
+		if (cmd->medium == 't' && safe_temp && fstat_ok &&
+		    fst.st_dev == lst.st_dev && fst.st_ino == lst.st_ino &&
+		    S_ISREG(fst.st_mode) && fst.st_uid == getuid())
 			unlink(path);
 		free(path);
 		if (rc < 0)
@@ -1208,9 +1264,7 @@ kgr_load_medium(const KgrCmd *cmd, const unsigned char *payload, size_t plen,
 	if (cmd->medium == 's') {
 		char *name;
 		struct stat st;
-		size_t file_size, start, want;
-		void *map;
-		int fd;
+		int fd, rc;
 
 		if (!plen || memchr(payload, '\0', plen))
 			return "EINVAL:invalid shm name";
@@ -1225,47 +1279,22 @@ kgr_load_medium(const KgrCmd *cmd, const unsigned char *payload, size_t plen,
 			free(name);
 			return "ENOENT:could not open shm object";
 		}
+		if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+		    st.st_uid != getuid() || st.st_size < 0) {
+			close(fd);
+			free(name);
+			return "EINVAL:invalid shm object";
+		}
 		shm_unlink(name);
 		free(name);
 
-		if (fstat(fd, &st) < 0 || st.st_size < 0) {
-			close(fd);
-			return "EINVAL:could not stat shm object";
-		}
-		file_size = (size_t)st.st_size;
-		start = cmd->offset;
-		if (start > file_size) {
-			close(fd);
-			return "EINVAL:shm offset out of range";
-		}
-		want = file_size - start;
-		if (cmd->size > 0 && cmd->size < want)
-			want = cmd->size;
-		if (want > max_bytes) {
-			close(fd);
-			return "EFBIG:shm payload too large";
-		}
-		if (want == 0) {
-			close(fd);
-			*out = malloc(1);
-			if (!*out)
-				return "ENOMEM:out of memory";
-			*out_len = 0;
-			*out_owned = 1;
-			return NULL;
-		}
-		map = mmap(NULL, file_size, PROT_READ, MAP_SHARED, fd, 0);
+		rc = kgr_read_fd_slice(fd, cmd->offset, cmd->size, out, out_len, max_bytes);
 		close(fd);
-		if (map == MAP_FAILED)
-			return "EINVAL:could not mmap shm object";
-		*out = malloc(want);
-		if (!*out) {
-			munmap(map, file_size);
-			return "ENOMEM:out of memory";
+		if (rc < 0) {
+			if (errno == EFBIG)
+				return "EFBIG:shm payload too large";
+			return "EINVAL:could not read shm object";
 		}
-		memcpy(*out, (const unsigned char *)map + start, want);
-		munmap(map, file_size);
-		*out_len = want;
 		*out_owned = 1;
 		return NULL;
 	}
@@ -1396,6 +1425,20 @@ kgr_rgba_to_premul_argb(const unsigned char *src, int w, int h, int bpp, int *op
 	return (unsigned char *)dst;
 }
 
+static void
+kgr_png_error_fn(png_structp png_ptr, png_const_charp msg)
+{
+	(void)msg;
+	longjmp(png_jmpbuf(png_ptr), 1);
+}
+
+static void
+kgr_png_warn_fn(png_structp png_ptr, png_const_charp msg)
+{
+	(void)png_ptr;
+	(void)msg;
+}
+
 static const char *
 kgr_decode_png(const unsigned char *data, size_t len,
                unsigned char **pixels_out, int *w_out, int *h_out,
@@ -1411,7 +1454,8 @@ kgr_decode_png(const unsigned char *data, size_t len,
 
 	if (len < 8 || png_sig_cmp(data, 0, 8) != 0)
 		return "EINVAL:invalid PNG signature";
-	png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+	png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL,
+	                             kgr_png_error_fn, kgr_png_warn_fn);
 	if (!png)
 		return "ENOMEM:libpng init failed";
 	info = png_create_info_struct(png);
@@ -1427,6 +1471,8 @@ kgr_decode_png(const unsigned char *data, size_t len,
 	}
 
 	png_set_user_limits(png, KGR_MAX_DIM, KGR_MAX_DIM);
+	png_set_chunk_cache_max(png, 1000);
+	png_set_chunk_malloc_max(png, 1024 * 1024);
 	png_set_read_fn(png, &reader, kgr_png_read_fn);
 	png_read_info(png, info);
 
@@ -1585,6 +1631,9 @@ kgr_decode_image(const KgrCmd *cmd, const unsigned char *data, size_t len,
 	size_t work_len = len;
 	unsigned char *inflated = NULL;
 	size_t max_bytes = kgr_raw_cap();
+	size_t inflate_cap = max_bytes;
+	uint64_t need = 0;
+	int bpp = 0;
 	const char *err = NULL;
 
 	if (indexed_bpp_out) *indexed_bpp_out = 0;
@@ -1592,8 +1641,39 @@ kgr_decode_image(const KgrCmd *cmd, const unsigned char *data, size_t len,
 
 	if (cmd->compression && cmd->compression != 'z')
 		return "EINVAL:unsupported compression";
+
+	if (cmd->format == 100) {
+		inflate_cap = max_bytes;
+	} else if (cmd->format == 8 || cmd->format == 16) {
+		bpp = cmd->format / 8;
+		if (!indexed_bpp_out || !indexed_data_out)
+			return "EINVAL:indexed color format not supported here";
+		if (cmd->width == 0 || cmd->height == 0)
+			return "EINVAL:missing width or height";
+		if (cmd->width > KGR_MAX_DIM || cmd->height > KGR_MAX_DIM)
+			return "EFBIG:image dimensions exceed limit";
+		need = (uint64_t)cmd->width * (uint64_t)cmd->height * (uint64_t)bpp;
+		if ((uint64_t)cmd->width * (uint64_t)cmd->height * 4u > max_bytes)
+			return "EFBIG:image exceeds memory limit";
+		inflate_cap = (need <= max_bytes - MIN(max_bytes, 4096u))
+			? (size_t)need + 4096u : max_bytes;
+	} else if (cmd->format == 24 || cmd->format == 32) {
+		bpp = (cmd->format == 24) ? 3 : 4;
+		if (cmd->width == 0 || cmd->height == 0)
+			return "EINVAL:missing width or height";
+		if (cmd->width > KGR_MAX_DIM || cmd->height > KGR_MAX_DIM)
+			return "EFBIG:image dimensions exceed limit";
+		need = (uint64_t)cmd->width * (uint64_t)cmd->height * (uint64_t)bpp;
+		if ((uint64_t)cmd->width * (uint64_t)cmd->height * 4u > max_bytes)
+			return "EFBIG:image exceeds memory limit";
+		inflate_cap = (need <= max_bytes - MIN(max_bytes, 4096u))
+			? (size_t)need + 4096u : max_bytes;
+	} else {
+		return "EINVAL:unsupported image format";
+	}
+
 	if (cmd->compression == 'z') {
-		err = kgr_inflate(data, len, &inflated, &work_len, max_bytes);
+		err = kgr_inflate(data, len, &inflated, &work_len, inflate_cap);
 		if (err)
 			return err;
 		work = inflated;
@@ -1603,65 +1683,59 @@ kgr_decode_image(const KgrCmd *cmd, const unsigned char *data, size_t len,
 		err = kgr_decode_png(work, work_len, pixels_out, w_out, h_out,
 		                     opaque_out, max_bytes);
 	} else if (cmd->format == 8 || cmd->format == 16) {
-		int bpp = cmd->format / 8;
-		uint64_t need;
-		if (!indexed_bpp_out || !indexed_data_out) {
-			err = "EINVAL:indexed color format not supported here";
-		} else if (cmd->width == 0 || cmd->height == 0) {
-			err = "EINVAL:missing width or height";
-		} else if (cmd->width > KGR_MAX_DIM || cmd->height > KGR_MAX_DIM) {
-			err = "EFBIG:image dimensions exceed limit";
+		if (work_len < need) {
+			err = "ENODATA:insufficient pixel data";
 		} else {
-			need = (uint64_t)cmd->width * (uint64_t)cmd->height * (uint64_t)bpp;
-			if ((uint64_t)cmd->width * (uint64_t)cmd->height * 4u > max_bytes) {
-				err = "EFBIG:image exceeds memory limit";
-			} else if (work_len < need) {
-				err = "ENODATA:insufficient pixel data";
+			unsigned char *rawcopy = malloc((size_t)need);
+			if (!rawcopy) {
+				err = "ENOMEM:out of memory";
 			} else {
-				unsigned char *rawcopy = malloc((size_t)need);
-				if (!rawcopy) {
-					err = "ENOMEM:out of memory";
-				} else {
-					memcpy(rawcopy, work, (size_t)need);
-					*indexed_data_out = rawcopy;
-					*indexed_bpp_out = bpp;
-					*w_out = (int)cmd->width;
-					*h_out = (int)cmd->height;
-					*opaque_out = (bpp == 1) ? 1 : 0;
-				}
-			}
-		}
-	} else if (cmd->format == 24 || cmd->format == 32) {
-		int bpp = (cmd->format == 24) ? 3 : 4;
-		uint64_t need;
-		if (cmd->width == 0 || cmd->height == 0) {
-			err = "EINVAL:missing width or height";
-		} else if (cmd->width > KGR_MAX_DIM || cmd->height > KGR_MAX_DIM) {
-			err = "EFBIG:image dimensions exceed limit";
-		} else {
-			need = (uint64_t)cmd->width * (uint64_t)cmd->height * (uint64_t)bpp;
-			if ((uint64_t)cmd->width * (uint64_t)cmd->height * 4u > max_bytes) {
-				err = "EFBIG:image exceeds memory limit";
-			} else if (work_len < need) {
-				err = "EINVAL:insufficient pixel data";
-			} else {
-				*pixels_out = kgr_rgba_to_premul_argb(work, (int)cmd->width,
-				                                      (int)cmd->height, bpp,
-				                                      opaque_out);
-				if (!*pixels_out)
-					err = "ENOMEM:out of memory";
-				else {
-					*w_out = (int)cmd->width;
-					*h_out = (int)cmd->height;
-				}
+				memcpy(rawcopy, work, (size_t)need);
+				*indexed_data_out = rawcopy;
+				*indexed_bpp_out = bpp;
+				*w_out = (int)cmd->width;
+				*h_out = (int)cmd->height;
+				*opaque_out = (bpp == 1) ? 1 : 0;
 			}
 		}
 	} else {
-		err = "EINVAL:unsupported image format";
+		if (work_len < need) {
+			err = "EINVAL:insufficient pixel data";
+		} else {
+			*pixels_out = kgr_rgba_to_premul_argb(work, (int)cmd->width,
+			                                      (int)cmd->height, bpp,
+			                                      opaque_out);
+			if (!*pixels_out)
+				err = "ENOMEM:out of memory";
+			else {
+				*w_out = (int)cmd->width;
+				*h_out = (int)cmd->height;
+			}
+		}
 	}
 
 	free(inflated);
 	return err;
+}
+
+static int
+kgr_clamp_dim(int64_t v)
+{
+	if (v < 1)
+		return 1;
+	if (v > KGR_MAX_DIM)
+		return KGR_MAX_DIM;
+	return (int)v;
+}
+
+static int
+kgr_clamp_cells(int64_t v)
+{
+	if (v < 1)
+		return 1;
+	if (v > INT_MAX)
+		return INT_MAX;
+	return (int)v;
 }
 
 void
@@ -1670,13 +1744,13 @@ kgr_placement_geometry(const KittyPlacement *p, int cw, int ch,
                        int *dst_w, int *dst_h,
                        int *pad_x, int *pad_y)
 {
-	int sw = p->src_w, sh = p->src_h;
-	int c = p->cols, r = p->rows;
-	int ox = p->is_virtual ? 0 : p->cell_x_offset;
-	int oy = p->is_virtual ? 0 : p->cell_y_offset;
+	int64_t sw = p->src_w, sh = p->src_h;
+	int64_t c = p->cols, r = p->rows;
+	int64_t ox = p->is_virtual ? 0 : p->cell_x_offset;
+	int64_t oy = p->is_virtual ? 0 : p->cell_y_offset;
+	int64_t ccw = cw > 0 ? cw : 1;
+	int64_t cch = ch > 0 ? ch : 1;
 
-	if (cw <= 0) cw = 1;
-	if (ch <= 0) ch = 1;
 	if (sw <= 0 || sh <= 0) {
 		*eff_cols = *eff_rows = *dst_w = *dst_h = *pad_x = *pad_y = 0;
 		return;
@@ -1684,52 +1758,65 @@ kgr_placement_geometry(const KittyPlacement *p, int cw, int ch,
 	if (p->is_virtual) {
 		/* Kitty virtual placement: default missing c/r from natural image size,
 		 * then fit inside vc*cw x vr*ch while preserving aspect ratio. */
-		int vc = c > 0 ? c : MAX(1, DIVCEIL(sw, cw));
-		int vr = r > 0 ? r : MAX(1, DIVCEIL(sh, ch));
-		int bw = vc * cw;
-		int bh = vr * ch;
-		if ((int64_t)sw * bh > (int64_t)sh * bw) {
-			*dst_w = bw;
-			*dst_h = MAX(1, (int)lround((double)bw * sh / sw));
+		int64_t vc = c > 0 ? c : MAX(1, (sw + ccw - 1) / ccw);
+		int64_t vr = r > 0 ? r : MAX(1, (sh + cch - 1) / cch);
+		int64_t bw = vc * ccw;
+		int64_t bh = vr * cch;
+		int dw, dh;
+		if (bw > KGR_MAX_DIM)
+			bw = KGR_MAX_DIM;
+		if (bh > KGR_MAX_DIM)
+			bh = KGR_MAX_DIM;
+		if (sw * bh > sh * bw) {
+			dw = kgr_clamp_dim(bw);
+			dh = kgr_clamp_dim((int64_t)lround((double)dw * sh / sw));
 			*pad_x = 0;
-			*pad_y = (bh - *dst_h) / 2;
+			*pad_y = (int)((bh - dh) / 2);
 		} else {
-			*dst_h = bh;
-			*dst_w = MAX(1, (int)lround((double)bh * sw / sh));
-			*pad_x = (bw - *dst_w) / 2;
+			dh = kgr_clamp_dim(bh);
+			dw = kgr_clamp_dim((int64_t)lround((double)dh * sw / sh));
+			*pad_x = (int)((bw - dw) / 2);
 			*pad_y = 0;
 		}
-		*eff_cols = vc;
-		*eff_rows = vr;
+		*dst_w = dw;
+		*dst_h = dh;
+		*eff_cols = kgr_clamp_cells(vc);
+		*eff_rows = kgr_clamp_cells(vr);
 		return;
 	}
 	if (c <= 0 && r <= 0) {
-		*dst_w = sw;
-		*dst_h = sh;
-		*eff_cols = MAX(1, DIVCEIL(sw + ox, cw));
-		*eff_rows = MAX(1, DIVCEIL(sh + oy, ch));
+		int dw = kgr_clamp_dim(sw);
+		int dh = kgr_clamp_dim(sh);
+		*dst_w = dw;
+		*dst_h = dh;
+		*eff_cols = kgr_clamp_cells((dw + ox + ccw - 1) / ccw);
+		*eff_rows = kgr_clamp_cells((dh + oy + cch - 1) / cch);
 		*pad_x = 0;
 		*pad_y = 0;
 	} else if (c > 0 && r <= 0) {
-		*eff_cols = c;
-		*dst_w = MAX(1, c * cw - ox);
-		*dst_h = MAX(1, (int)lround((double)(*dst_w) * sh / sw));
-		*eff_rows = MAX(1, DIVCEIL(*dst_h + oy, ch));
+		int dw = kgr_clamp_dim(c * ccw - ox);
+		int dh = kgr_clamp_dim((int64_t)lround((double)dw * sh / sw));
+		*eff_cols = kgr_clamp_cells(c);
+		*dst_w = dw;
+		*dst_h = dh;
+		*eff_rows = kgr_clamp_cells((dh + oy + cch - 1) / cch);
 		*pad_x = 0;
 		*pad_y = 0;
 	} else if (c <= 0 && r > 0) {
-		*eff_rows = r;
-		*dst_h = MAX(1, r * ch - oy);
-		*dst_w = MAX(1, (int)lround((double)(*dst_h) * sw / sh));
-		*eff_cols = MAX(1, DIVCEIL(*dst_w + ox, cw));
+		int dh = kgr_clamp_dim(r * cch - oy);
+		int dw = kgr_clamp_dim((int64_t)lround((double)dh * sw / sh));
+		*eff_rows = kgr_clamp_cells(r);
+		*dst_h = dh;
+		*dst_w = dw;
+		*eff_cols = kgr_clamp_cells((dw + ox + ccw - 1) / ccw);
 		*pad_x = 0;
 		*pad_y = 0;
 	} else {
 		/* Normal placements stretch to fill (c*cw - ox) x (r*ch - oy). */
-		*eff_cols = c;
-		*eff_rows = r;
-		*dst_w = MAX(1, c * cw - ox);
-		*dst_h = MAX(1, r * ch - oy);
+		*eff_cols = kgr_clamp_cells(c);
+		*eff_rows = kgr_clamp_cells(r);
+		*dst_w = kgr_clamp_dim(c * ccw - ox);
+		*dst_h = kgr_clamp_dim(r * cch - oy);
 		*pad_x = 0;
 		*pad_y = 0;
 	}
@@ -1747,7 +1834,9 @@ kgr_scale_surface(const unsigned char *pixels, int img_w, int img_h,
 
 	if (!pixels || dst_w <= 0 || dst_h <= 0 || img_w <= 0 || img_h <= 0 ||
 	    sw <= 0 || sh <= 0 || sx < 0 || sy < 0 ||
-	    sx > img_w - sw || sy > img_h - sh || img_w > INT_MAX / 4)
+	    sx > img_w - sw || sy > img_h - sh || img_w > INT_MAX / 4 ||
+	    dst_w > KGR_MAX_DIM || dst_h > KGR_MAX_DIM ||
+	    (uint64_t)dst_w * (uint64_t)dst_h * 4u > kgr_raw_cap())
 		return NULL;
 
 	sub = (const uint32_t *)pixels + (size_t)sy * (size_t)img_w + (size_t)sx;
@@ -1756,7 +1845,7 @@ kgr_scale_surface(const unsigned char *pixels, int img_w, int img_h,
 	if (!src || (dst_w == sw && dst_h == sh))
 		return src;
 
-	scaled = pixman_image_create_bits(PIXMAN_a8r8g8b8, dst_w, dst_h, NULL, 0);
+	scaled = pixman_image_create_bits_no_clear(PIXMAN_a8r8g8b8, dst_w, dst_h, NULL, 0);
 	if (!scaled)
 		goto fail;
 	pixman_transform_init_scale(&transform,
@@ -1789,6 +1878,54 @@ fail:
 		pixman_image_unref(scaled);
 	pixman_image_unref(src);
 	return NULL;
+}
+
+void
+kgr_placement_ensure_scaled(KittyGraphics *g, KittyPlacement *p,
+                            int cw, int ch, int dst_w, int dst_h)
+{
+	size_t cap, need = 0;
+
+	if (!p || !p->img)
+		return;
+	kgr_ensure_image_pixels(p->img);
+	if (p->scaled && p->scaled_cw == cw && p->scaled_ch == ch &&
+	    p->scaled_w == dst_w && p->scaled_h == dst_h &&
+	    p->scaled_gen == p->img->pixel_gen)
+		return;
+	kgr_free_placement_scaled(g, p);
+	if (dst_w <= 0 || dst_h <= 0 || dst_w > KGR_MAX_DIM || dst_h > KGR_MAX_DIM)
+		return;
+	cap = kgr_raw_cap();
+	if (dst_w != p->src_w || dst_h != p->src_h) {
+		uint64_t bytes = (uint64_t)dst_w * (uint64_t)dst_h * 4u;
+		if (bytes > cap)
+			return;
+		need = (size_t)bytes;
+		if (g) {
+			KittyPlacement *other;
+			for (other = g->placements; other && g->scaled_bytes + need > cap;
+			     other = other->next) {
+				if (other != p && other->scaled_bytes > 0)
+					kgr_free_placement_scaled(g, other);
+			}
+			if (g->scaled_bytes + need > cap)
+				return;
+		}
+	}
+	p->scaled = kgr_scale_surface(p->img->pixels, p->img->width, p->img->height,
+	                              p->src_x, p->src_y, p->src_w, p->src_h,
+	                              dst_w, dst_h);
+	if (p->scaled) {
+		p->scaled_w = dst_w;
+		p->scaled_h = dst_h;
+		p->scaled_cw = cw;
+		p->scaled_ch = ch;
+		p->scaled_gen = p->img->pixel_gen;
+		p->scaled_bytes = need;
+		if (g)
+			g->scaled_bytes += need;
+	}
 }
 
 static int
@@ -2109,7 +2246,7 @@ kgr_create_placement(KittyGraphics *g, KittyImage *im, const KgrCmd *cmd)
 				return aerr;
 		}
 		kgr_dirty_placement_rows(g, existing);
-		kgr_free_placement_scaled(existing);
+		kgr_free_placement_scaled(g, existing);
 		if (existing->parent_img_seq && !parent_seq && g->relative_count > 0)
 			g->relative_count--;
 		else if (!existing->parent_img_seq && parent_seq)
@@ -2461,7 +2598,7 @@ kgr_tick_animations(int64_t now_ms, double *next_timeout_ms)
 		next_at = im->frame_shown_ms + f->gap;
 		if (now_ms >= next_at) {
 			int stopped = 0;
-			uint32_t cand = im->current_frame;
+			uint32_t cand = im->current_frame, steps = 0;
 			do {
 				uint32_t nxt = (cand + 1) % im->frame_count;
 				if (nxt == 0) {
@@ -2475,6 +2612,10 @@ kgr_tick_animations(int64_t now_ms, double *next_timeout_ms)
 					}
 				}
 				cand = nxt;
+				if (++steps >= im->frame_count) {
+					stopped = 1;
+					break;
+				}
 			} while (im->frames[cand].gap <= 0);
 			if (stopped)
 				continue;

@@ -80,6 +80,7 @@ typedef struct KittyPlacement {
 	int scaled_w, scaled_h;
 	int scaled_cw, scaled_ch;
 	uint64_t scaled_gen;
+	size_t scaled_bytes;
 } KittyPlacement;
 
 struct KittyGraphics {
@@ -88,6 +89,7 @@ struct KittyGraphics {
 	KittyPlacement *placements;
 	KittyPlacement *placements_tail;
 	size_t total_bytes;
+	size_t scaled_bytes;
 	uint32_t next_id;
 	uint64_t next_seq;
 	uint64_t next_placement_id;
@@ -172,6 +174,8 @@ pixman_image_t *kgr_scale_surface(const unsigned char *pixels,
                                   int img_w, int img_h,
                                   int sx, int sy, int sw, int sh,
                                   int dst_w, int dst_h);
+void kgr_placement_ensure_scaled(KittyGraphics *g, KittyPlacement *p,
+                                 int cw, int ch, int dst_w, int dst_h);
 
 /* Called by kitty_graphics.c */
 void tkgr_advance_cursor(int cols, int rows);

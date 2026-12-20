@@ -446,6 +446,30 @@ static void test_media_and_security(void)
 	reset_replies();
 	send_apc_payload("a=t,i=18,f=24,s=1,v=1,o=z", (unsigned char *)"notzlib", 7);
 	assert(strstr(reply_buf, "EINVAL") != NULL);
+
+	/* Reject t=t path traversal without unlinking target */
+	char trav_real[] = "/tmp/st-kgr-tty-graphics-protocol-trav-XXXXXX";
+	char trav_path[128];
+	fd = mkstemp(trav_real);
+	assert(fd >= 0);
+	assert(write(fd, rgb, sizeof rgb) == (ssize_t)sizeof rgb);
+	close(fd);
+	snprintf(trav_path, sizeof trav_path, "/tmp/../tmp/%s", strrchr(trav_real, '/') + 1);
+	reset_replies();
+	send_apc_payload("a=t,i=19,t=t,f=24,s=2,v=2", (unsigned char *)trav_path, strlen(trav_path));
+	assert(access(trav_real, F_OK) == 0);
+	unlink(trav_real);
+
+	/* Invalid dimensions with o=z rejected before inflation */
+	reset_replies();
+	send_apc_payload("a=t,i=20,f=24,s=0,v=0,o=z", (unsigned char *)"notzlib", 7);
+	assert(strstr(reply_buf, "missing width or height") != NULL);
+
+	/* Invalid mid-group base64 padding (AB=A) must be rejected */
+	reset_replies();
+	const char *bad_b64 = "a=t,i=21,f=24,s=1,v=1;AB=A";
+	kgr_handle_apc(bad_b64, strlen(bad_b64));
+	assert(strstr(reply_buf, "EINVAL") != NULL);
 }
 
 static void test_ids_lru_and_transient(void)
@@ -549,6 +573,32 @@ static void test_scaling_and_layout(void)
 	win.cw = 8; win.ch = 8;
 	kgr_invalidate_caches();
 	assert(term.kgr->placements->eff_cols == 1 && term.kgr->placements->eff_rows == 1);
+
+	/* Huge requested grid clamps cleanly without signed int overflow */
+	KittyPlacement huge = { .src_w = 1, .src_h = 1, .cols = 500000, .rows = 500000, .is_virtual = 0 };
+	kgr_placement_geometry(&huge, 10, 20, &ec, &er, &dw, &dh, &px, &py);
+	assert(dw == 10000 && dh == 10000);
+	KittyPlacement hugev = { .src_w = 1, .src_h = 1, .cols = 500000, .rows = 500000, .is_virtual = 1 };
+	kgr_placement_geometry(&hugev, 10, 20, &ec, &er, &dw, &dh, &px, &py);
+	assert(dw <= 10000 && dh <= 10000 && dw >= 1 && dh >= 1);
+
+	/* Scaled-surface budget accounts bytes and evicts older cached surfaces */
+	setup_term(20, 10, 4, 4);
+	unsigned char px1[4] = { 0xff, 0x00, 0x00, 0xff };
+	send_apc_payload("a=T,i=1,p=1,f=32,s=1,v=1,C=1,q=2", px1, sizeof px1);
+	send_apc_payload("a=p,i=1,p=2,C=1,q=2", NULL, 0);
+	KittyPlacement *p2 = term.kgr->placements;
+	KittyPlacement *p1 = p2->next;
+	assert(p1 && p2);
+	/* First scaled surface is small and tracked */
+	kgr_placement_ensure_scaled(term.kgr, p1, 4, 4, 3000, 3000);
+	assert(p1->scaled && p1->scaled_bytes == (size_t)3000 * 3000 * 4u);
+	assert(term.kgr->scaled_bytes == p1->scaled_bytes);
+	/* Second large surface (36 MB + 36 MB > 64 MB cap) evicts p1->scaled */
+	kgr_placement_ensure_scaled(term.kgr, p2, 4, 4, 3000, 3000);
+	assert(p2->scaled && !p1->scaled && p1->scaled_bytes == 0);
+	assert(term.kgr->scaled_bytes == (size_t)3000 * 3000 * 4u);
+	assert(term.kgr->scaled_bytes <= (64u * 1024u * 1024u));
 }
 
 static void test_cursor_and_deletions(void)
@@ -1090,6 +1140,15 @@ static void test_animations(void)
 	/* Delete frame 2 via d=f -> frame_count drops 4 -> 3, current_frame stays valid */
 	send_apc_payload("a=d,d=f,i=50,r=2", NULL, 0);
 	assert(im->frame_count == 3);
+
+	/* Deleting the sole placement of an animated image clears is_drawn */
+	im->is_drawn = 1;
+	im->anim_state = KGR_ANIM_RUNNING;
+	im->max_loops = 0;
+	send_apc_payload("a=d,d=i,i=50,q=2", NULL, 0);
+	assert(term.kgr->images == im && im->refcount == 0 && !im->is_drawn);
+	assert(kgr_tick_animations(t0 + 500, &wait) == 0 && wait == -1.0);
+
 	send_apc_payload("a=d,d=f,i=50,r=1", NULL, 0);
 	send_apc_payload("a=d,d=f,i=50,r=1", NULL, 0);
 	assert(im->frame_count == 1);

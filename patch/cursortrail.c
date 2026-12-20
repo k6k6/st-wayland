@@ -65,7 +65,8 @@ trailvisible(void)
 static int
 trailneedsframe(void)
 {
-	return IS_SET(MODE_VISIBLE) && (trail.active || trail.painted);
+	return IS_SET(MODE_VISIBLE) &&
+		(trail.painted || (trail.active && !IS_SET(MODE_HIDE)));
 }
 
 static void
@@ -278,15 +279,21 @@ trailupdate(int cx, int cy, Glyph g, Color color, const struct timespec *nowp)
 	screen = trail.valid && trail.screen != term.line;
 	/* A cursor shape change (DECSCUSR) is not a snapping context: TUIs such
 	 * as Neovim emit it in the same write as the cursor move that belongs to
-	 * the new mode, so the move must still animate. Only a shape change that
-	 * comes alone rectifies the resting node, without a trail. The same
-	 * write also bypasses the dwell/threshold skip below: a mode switch is a
-	 * deliberate one-cell jump, not the machine-driven churn those guard
-	 * against. */
+	 * the new mode, so the move must still animate. A shape change that comes
+	 * alone rectifies the resting node when idle, or retargets the head node's
+	 * geometry without cancelling an in-flight trail. The same write also
+	 * bypasses the dwell/threshold skip below: a mode switch is a deliberate
+	 * one-cell jump, not the machine-driven churn those guard against. */
 	restyle = trail.valid && (trail.style != win.cursor ||
 		trail.wide != wide || trail.keyboard != keyboard);
 	moved = trail.cx != cx || trail.cy != cy;
 	dwell = TIMEDIFF(now, trail.moved);
+	/* Advance any in-flight path to `now` before evaluating a new move:
+	 * an old path retracts over its true pre-append length, and a path
+	 * preserved across a long MODE_HIDE expires cleanly before a new jump
+	 * starts from the resting position. */
+	if (trail.active && !context)
+		trailadvance(&now);
 	/* A screen switch belongs with restyle: a deliberate one-shot jump, not
 	 * the machine-driven churn the dwell/threshold skip guards against. */
 	if (context || (moved && !restyle && !screen && !trail.active &&
@@ -296,8 +303,8 @@ trailupdate(int cx, int cy, Glyph g, Color color, const struct timespec *nowp)
 		trailsnap(target);
 	} else if (moved) {
 		/* Preserve the existing start timing: idle time is dwell, not time
-		 * spent chasing. In flight, retain the last rendered timestamp and
-		 * append the new segment to the ribbon. */
+		 * spent chasing. When trail.active is true, trailadvance() above
+		 * has already brought trail.updated up to now. */
 		if (!trail.active) {
 			if (trail.count == 0)
 				trailsnap(trail.target);
@@ -306,7 +313,14 @@ trailupdate(int cx, int cy, Glyph g, Color color, const struct timespec *nowp)
 		trailappend(trailnode_from_rect(target));
 		trail.active = trail.count >= 2 && trailpathlen() >= 0.5;
 	} else if (restyle) {
-		trailsnap(target);
+		if (trail.active && trail.count >= 2) {
+			trail.nodes[trail.count - 1] = trailnode_from_rect(target);
+			trail.active = trailpathlen() >= 0.5;
+			if (!trail.active)
+				trailsnap(target);
+		} else {
+			trailsnap(target);
+		}
 	}
 	if (!trail.active)
 		trail.updated = now;
@@ -407,11 +421,10 @@ trailpaint(const struct timespec *nowp)
 	}
 	if (!trailvisible()) {
 		/* Cursor hidden for this frame: trailprepare() already dirtied the
-		 * old trail rows, so erase it here but keep the recorded position.
-		 * The animation is dropped (it could not be seen) and the resting
-		 * node aligned to the recorded target, so nothing asks for frames
-		 * that would never paint anything. */
-		trailsnap(trail.target);
+		 * old trail rows, so erase it here while keeping the recorded
+		 * position and any in-flight path. trailneedsframe() ignores
+		 * trail.active under MODE_HIDE so hidden frames do not spin; the
+		 * next visible frame advances the saved path by real elapsed time. */
 		trail.painted = 0;
 		return;
 	}

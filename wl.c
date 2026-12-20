@@ -304,7 +304,17 @@ static struct {
 
 /* mouse wheel accumulation */
 static double axisacc[2];
-static int axisdiscrete[2];
+static int axisacc120[2];
+static struct {
+	int has_axis;
+	int has_discrete;
+	int has_value120;
+	int stopped;
+	double axis;
+	int32_t discrete;
+	int32_t value120;
+	uint32_t time;
+} axispending[2];
 
 /* input method (zwp_text_input_v3) */
 static struct {
@@ -941,8 +951,18 @@ present(void)
 	wl_surface_attach(xw.win, b->buffer, 0, 0);
 	for (unsigned int i = 0; i < b->damage.count; i++) {
 		DamageRect r = b->damage.rects[i];
-		wl_surface_damage_buffer(xw.win, r.x1, r.y1,
-				r.x2 - r.x1, r.y2 - r.y1);
+		if (compositorversion >= 4) {
+			wl_surface_damage_buffer(xw.win, r.x1, r.y1,
+					r.x2 - r.x1, r.y2 - r.y1);
+		} else {
+			double sc = xw.scale > 0.0 ? xw.scale : 1.0;
+			int lx1 = (int)floor(r.x1 / sc);
+			int ly1 = (int)floor(r.y1 / sc);
+			int lx2 = (int)ceil(r.x2 / sc);
+			int ly2 = (int)ceil(r.y2 / sc);
+			wl_surface_damage(xw.win, lx1, ly1,
+					MAX(1, lx2 - lx1), MAX(1, ly2 - ly1));
+		}
 	}
 	damageclear(&b->damage);
 	b->busy = 1;
@@ -2085,7 +2105,7 @@ mousereport(MouseEvent *e)
 			if (IS_SET(MODE_MOUSEX10))
 				return;
 			/* Don't send release events for the scroll wheel */
-			if (btn == 4 || btn == 5)
+			if (btn >= 4 && btn <= 7)
 				return;
 		}
 		code = 0;
@@ -2549,6 +2569,10 @@ xloadcolor(int i, const char *name, Color *ncolor)
 static void
 applyalpha(Color *c, float a)
 {
+	if (!isfinite(a) || a < 0.0f)
+		a = 0.0f;
+	else if (a > 1.0f)
+		a = 1.0f;
 	c->color.alpha = (unsigned short)(0xffff * a);
 	setpixel(c);
 }
@@ -3345,6 +3369,9 @@ static void
 pointer_leave(void *data, struct wl_pointer *pointer, uint32_t serial, struct wl_surface *surface)
 {
 	xw.serial = serial;
+	memset(axispending, 0, sizeof axispending);
+	axisacc[0] = axisacc[1] = 0;
+	axisacc120[0] = axisacc120[1] = 0;
 }
 
 static void
@@ -3436,22 +3463,55 @@ static void
 pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis, wl_fixed_t value)
 {
 	int a = axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? 0 : 1;
-	int n;
+	double v = wl_fixed_to_double(value);
 
-	if (axisdiscrete[a]) /* discrete steps already handled for this frame */
+	if (seatversion < 5) {
+		int n;
+		axisacc[a] += v;
+		n = (int)(axisacc[a] / 10.0);
+		if (n != 0) {
+			axisacc[a] -= n * 10.0;
+			wheelclicks(a, n, time);
+		}
 		return;
-	axisacc[a] += wl_fixed_to_double(value);
-	n = (int)(axisacc[a] / 10.0);
-	if (n != 0) {
-		axisacc[a] -= n * 10.0;
-		wheelclicks(a, n, time);
 	}
+	axispending[a].has_axis = 1;
+	axispending[a].axis += v;
+	axispending[a].time = time;
 }
 
 static void
 pointer_frame(void *data, struct wl_pointer *pointer)
 {
-	axisdiscrete[0] = axisdiscrete[1] = 0;
+	int a, n;
+
+	for (a = 0; a < 2; a++) {
+		if (axispending[a].has_value120) {
+			axisacc120[a] += axispending[a].value120;
+			n = axisacc120[a] / 120;
+			if (n != 0) {
+				axisacc120[a] -= n * 120;
+				wheelclicks(a, n, axispending[a].time);
+			}
+			axisacc[a] = 0;
+		} else if (axispending[a].has_discrete) {
+			wheelclicks(a, axispending[a].discrete, axispending[a].time);
+			axisacc[a] = 0;
+			axisacc120[a] = 0;
+		} else if (axispending[a].has_axis) {
+			axisacc[a] += axispending[a].axis;
+			n = (int)(axisacc[a] / 10.0);
+			if (n != 0) {
+				axisacc[a] -= n * 10.0;
+				wheelclicks(a, n, axispending[a].time);
+			}
+		}
+		if (axispending[a].stopped) {
+			axisacc[a] = 0;
+			axisacc120[a] = 0;
+		}
+		memset(&axispending[a], 0, sizeof axispending[a]);
+	}
 }
 
 static void
@@ -3463,31 +3523,31 @@ static void
 pointer_axis_stop(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis)
 {
 	int a = axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? 0 : 1;
-	axisacc[a] = 0;
+
+	if (seatversion < 5) {
+		axisacc[a] = 0;
+		axisacc120[a] = 0;
+		return;
+	}
+	axispending[a].stopped = 1;
 }
 
 static void
 pointer_axis_discrete(void *data, struct wl_pointer *pointer, uint32_t axis, int32_t discrete)
 {
 	int a = axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? 0 : 1;
-	axisdiscrete[a] = 1;
-	wheelclicks(a, discrete, 0);
+
+	axispending[a].has_discrete = 1;
+	axispending[a].discrete += discrete;
 }
 
 static void
 pointer_axis_value120(void *data, struct wl_pointer *pointer, uint32_t axis, int32_t value120)
 {
-	static int acc[2];
 	int a = axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? 0 : 1;
-	int n;
 
-	axisdiscrete[a] = 1;
-	acc[a] += value120;
-	n = acc[a] / 120;
-	if (n != 0) {
-		acc[a] -= n * 120;
-		wheelclicks(a, n, 0);
-	}
+	axispending[a].has_value120 = 1;
+	axispending[a].value120 += value120;
 }
 
 static void
@@ -3579,7 +3639,14 @@ wlsetpointer(int shape)
 	if (compositorversion >= 3)
 		wl_surface_set_buffer_scale(xw.cursorsurface, outputscale);
 	wl_surface_attach(xw.cursorsurface, buffer, 0, 0);
-	wl_surface_damage(xw.cursorsurface, 0, 0, image->width, image->height);
+	if (compositorversion >= 4) {
+		wl_surface_damage_buffer(xw.cursorsurface, 0, 0, image->width, image->height);
+	} else {
+		int s = outputscale > 0 ? outputscale : 1;
+		wl_surface_damage(xw.cursorsurface, 0, 0,
+				MAX(1, DIVCEIL((int)image->width, s)),
+				MAX(1, DIVCEIL((int)image->height, s)));
+	}
 	wl_surface_commit(xw.cursorsurface);
 	wl_pointer_set_cursor(xw.pointer, xw.pointerserial, xw.cursorsurface,
 			image->hotspot_x / outputscale, image->hotspot_y / outputscale);
@@ -3601,7 +3668,11 @@ ime_clearpreedit(void)
 	if (ime.preedit) {
 		free(ime.preedit);
 		ime.preedit = NULL;
+		#if REFLOW_PATCH
+		ime_dirtyrow(scrolledrow(ime.row));
+		#else
 		ime_dirtyrow(ime.row);
+		#endif
 	}
 	ime.pre_begin = ime.pre_end = -1;
 	ime.row = -1;
@@ -4437,12 +4508,13 @@ xdrawglyphfontspecs(const GlyphFontSpec *specs, Glyph base, int len, int x, int 
 			vec_restore(xw.draw);
 			vec_stroke(xw.draw);
 			vec_restore(xw.draw);
-			adddamage(winx, wy - wlw, width, wh + 2 * wlw);
+			adddamage(MAX(0, winx - 1), wy - wlw, width + 1, wh + 2 * wlw);
 #elif UNDERCURL_STYLE == UNDERCURL_SPIKY
 			// Make the underline corridor larger
 			/*
 			wy -= wh;
 			*/
+			wh = MAX(wh, 1);
 			wh *= 2;
 
 			// Set the angle of the slope to 45°
@@ -4547,6 +4619,7 @@ xdrawglyphfontspecs(const GlyphFontSpec *specs, Glyph base, int len, int x, int 
 			float capRatio = 0.5f;
 
 			// Make the underline corridor larger
+			wh = MAX(wh, 1);
 			wh *= 2;
 
 			// Set the angle of the slope to 45°
@@ -5505,7 +5578,7 @@ drawline(Line line, int x1, int y1, int x2)
 	i = j = ox = 0;
 	for (x = x1; x < x2; x++) {
 		new = line[x];
-		if (new.mode == ATTR_WDUMMY)
+		if (new.mode & ATTR_WDUMMY)
 			continue;
 		if (selected(x, y1))
 			#if SELECTION_COLORS_PATCH
@@ -5558,7 +5631,7 @@ drawline(Line line, int x1, int y1, int x2)
 	i = ox = 0;
 	for (x = x1; x < x2; x++) {
 		new = line[x];
-		if (new.mode == ATTR_WDUMMY)
+		if (new.mode & ATTR_WDUMMY)
 			continue;
 		if (selected(x, y1))
 			#if SELECTION_COLORS_PATCH
@@ -5604,7 +5677,7 @@ drawline(Line line, int x1, int y1, int x2)
 		i = ox = 0;
 		for (x = x1; x < x2 && i < numspecs; x++) {
 			new = line[x];
-			if (new.mode == ATTR_WDUMMY)
+			if (new.mode & ATTR_WDUMMY)
 				continue;
 			if (selected(x, y1))
 				#if SELECTION_COLORS_PATCH
@@ -5645,7 +5718,7 @@ drawline(Line line, int x1, int y1, int x2)
 	i = ox = 0;
 	for (x = x1; x < x2 && i < numspecs; x++) {
 		new = line[x];
-		if (new.mode == ATTR_WDUMMY)
+		if (new.mode & ATTR_WDUMMY)
 			continue;
 		if (selected(x, y1))
 			#if SELECTION_COLORS_PATCH
@@ -5941,25 +6014,7 @@ kgr_placement_cmp(const KittyPlacement *a, const KittyPlacement *b)
 static void
 kgr_ensure_scaled(KittyPlacement *p, int dst_w, int dst_h)
 {
-	kgr_ensure_image_pixels(p->img);
-	if (p->scaled && p->scaled_cw == win.cw && p->scaled_ch == win.ch &&
-	    p->scaled_w == dst_w && p->scaled_h == dst_h &&
-	    p->scaled_gen == p->img->pixel_gen)
-		return;
-	if (p->scaled) {
-		pixman_image_unref(p->scaled);
-		p->scaled = NULL;
-	}
-	p->scaled = kgr_scale_surface(p->img->pixels, p->img->width, p->img->height,
-	                              p->src_x, p->src_y, p->src_w, p->src_h,
-	                              dst_w, dst_h);
-	if (p->scaled) {
-		p->scaled_w = dst_w;
-		p->scaled_h = dst_h;
-		p->scaled_cw = win.cw;
-		p->scaled_ch = win.ch;
-		p->scaled_gen = p->img->pixel_gen;
-	}
+	kgr_placement_ensure_scaled(term.kgr, p, win.cw, win.ch, dst_w, dst_h);
 }
 
 static void
@@ -6427,15 +6482,13 @@ kpress(xkb_keycode_t keycode)
 				}
 			}
 		}
-		if (match(XK_NO_MOD, state) ||
-			(XKB_KEY_Shift_L | XKB_KEY_Shift_R) & state )
+		if (match(XK_NO_MOD, state) || match(ShiftMask, state))
 			win.mode ^= kbds_keyboardhandler(ksym, buf, len, 0);
 		return;
 	}
 	#elif KEYBOARDSELECT_PATCH
 	if ( IS_SET(MODE_KBDSELECT) ) {
-		if ( match(XK_NO_MOD, state) ||
-			(XKB_KEY_Shift_L | XKB_KEY_Shift_R) & state )
+		if ( match(XK_NO_MOD, state) || match(ShiftMask, state) )
 			win.mode ^= trt_kbdselect(ksym, buf, len);
 		return;
 	}

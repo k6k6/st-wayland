@@ -199,6 +199,9 @@ tclearglyph(Glyph *gp, int usecurattr)
 	}
 	gp->mode = ATTR_NULL;
 	gp->u = ' ';
+	#if UNDERCURL_PATCH
+	gp->ul = 0;
+	#endif // UNDERCURL_PATCH
 }
 
 /* Reflow keeps completed rows packed, including those which might eventually
@@ -289,7 +292,7 @@ treflow(int col, int row)
 			ox = 0, oy++, nx = 0;
 		} else/* if (col - nx < len - ox) */ {
 			tviewcopy(&bufline[nx], view, ox, col - nx);
-			if (bufline[col - 1].mode & ATTR_WIDE) {
+			if (col > 1 && (bufline[col - 1].mode & ATTR_WIDE)) {
 				bufline[col - 2].mode |= ATTR_WRAP;
 				bufline[col - 1] = blank;
 				ox--;
@@ -809,12 +812,31 @@ tclearregion(int x1, int y1, int x2, int y2, int usecurattr)
 {
 	int x, y;
 
+	if (x1 > x2 || y1 > y2 || x2 < 0 || y2 < 0 ||
+	    x1 >= term.col || y1 >= term.row)
+		return;
+	LIMIT(x1, 0, term.col - 1);
+	LIMIT(x2, 0, term.col - 1);
+	LIMIT(y1, 0, term.row - 1);
+	LIMIT(y2, 0, term.row - 1);
+
 	/* regionselected() takes relative coordinates */
 	if (regionselected(x1, y1+term.scr, x2, y2+term.scr))
 		selclear();
 
 	for (y = y1; y <= y2; y++) {
-		tdirtcols(y, x1, x2 + 1);
+		int d1 = x1, d2 = x2 + 1;
+		if (x1 > 0 && (term.line[y][x1].mode & ATTR_WDUMMY)) {
+			term.line[y][x1 - 1].u = ' ';
+			term.line[y][x1 - 1].mode &= ~ATTR_WIDE;
+			d1 = x1 - 1;
+		}
+		if (x2 + 1 < term.col && (term.line[y][x2].mode & ATTR_WIDE)) {
+			term.line[y][x2 + 1].u = ' ';
+			term.line[y][x2 + 1].mode &= ~ATTR_WDUMMY;
+			d2 = x2 + 2;
+		}
+		tdirtcols(y, d1, d2);
 		for (x = x1; x <= x2; x++)
 			tclearglyph(&term.line[y][x], usecurattr);
 	}
@@ -851,40 +873,62 @@ tnew(int col, int row)
 void
 tdeletechar(int n)
 {
-	int src, dst, size;
+	int src, dst, size, d0;
 	Line line;
 
 	if (n <= 0)
 		return;
 	dst = term.c.x;
-	src = MIN(term.c.x + n, term.col);
+	src = (n >= term.col - term.c.x) ? term.col : term.c.x + n;
 	size = term.col - src;
+	line = term.line[term.c.y];
+	d0 = dst;
+	if (dst > 0 && (line[dst].mode & ATTR_WDUMMY)) {
+		line[dst - 1].u = ' ';
+		line[dst - 1].mode &= ~ATTR_WIDE;
+		d0 = dst - 1;
+	}
+	if (src < term.col && (line[src].mode & ATTR_WDUMMY)) {
+		line[src].u = ' ';
+		line[src].mode &= ~ATTR_WDUMMY;
+	}
 	if (size > 0) { /* otherwise src would point beyond the array
 	                   https://stackoverflow.com/questions/29844298 */
-		line = term.line[term.c.y];
 		memmove(&line[dst], &line[src], size * sizeof(Glyph));
 	}
-	tdirtcols(term.c.y, dst, term.col);
+	tdirtcols(term.c.y, d0, term.col);
 	tclearregion(dst + size, term.c.y, term.col - 1, term.c.y, 1);
 }
 
 void
 tinsertblank(int n)
 {
-	int src, dst, size;
+	int src, dst, size, d0;
 	Line line;
 
 	if (n <= 0)
 		return;
-	dst = MIN(term.c.x + n, term.col);
+	dst = (n >= term.col - term.c.x) ? term.col : term.c.x + n;
 	src = term.c.x;
 	size = term.col - dst;
+	line = term.line[term.c.y];
+	d0 = src;
+	if (src > 0 && (line[src].mode & ATTR_WDUMMY)) {
+		line[src - 1].u = ' ';
+		line[src - 1].mode &= ~ATTR_WIDE;
+		line[src].u = ' ';
+		line[src].mode &= ~ATTR_WDUMMY;
+		d0 = src - 1;
+	}
 
 	if (size > 0) { /* otherwise dst would point beyond the array */
-		line = term.line[term.c.y];
 		memmove(&line[dst], &line[src], size * sizeof(Glyph));
+		if (line[term.col - 1].mode & ATTR_WIDE) {
+			line[term.col - 1].u = ' ';
+			line[term.col - 1].mode &= ~ATTR_WIDE;
+		}
 	}
-	tdirtcols(term.c.y, src, term.col);
+	tdirtcols(term.c.y, d0, term.col);
 	tclearregion(src, term.c.y, dst - 1, term.c.y, 1);
 }
 
@@ -981,7 +1025,7 @@ selsnap(int *x, int *y, int direction)
 		 * Snap around if the word wraps around at the end or
 		 * beginning of a line.
 		 */
-		maxlen = (TLINE(*y)[term.col-2].mode & ATTR_WRAP) ? term.col-1 : term.col;
+		maxlen = (term.col >= 2 && (TLINE(*y)[term.col-2].mode & ATTR_WRAP)) ? term.col-1 : term.col;
 		LIMIT(*x, 0, maxlen - 1);
 		prevgp = &TLINE(*y)[*x];
 		prevdelim = ISDELIM(prevgp->u);
@@ -996,7 +1040,7 @@ selsnap(int *x, int *y, int direction)
 				if (!tiswrapped(TLINE(direction > 0 ? *y : newy)))
 					break;
 
-				maxlen = (TLINE(newy)[term.col-2].mode & ATTR_WRAP) ? term.col-1 : term.col;
+				maxlen = (term.col >= 2 && (TLINE(newy)[term.col-2].mode & ATTR_WRAP)) ? term.col-1 : term.col;
 				newx = direction > 0 ? 0 : maxlen - 1;
 			}
 

@@ -108,16 +108,19 @@ timing(void)
 	update(2, 2, 0, blank); update(20, 8, 100, blank);
 	assert(!trail.valid && trail.count == 0 && !trailneedsframe());
 
-	/* Retargeting in flight preserves tail position and frame clock. */
+	/* Retargeting in flight advances the prior leg to `now` before appending. */
+	jump(); advance(160);
+	TrailNode expected = trail.nodes[0];
 	jump(); advance(150);
 	saved = trail.nodes[0];
 	update(1, 8, 160, blank);
 	assert(trail.active && trail.count == 3);
-	assert(fabs(trail.nodes[0].x - saved.x) < 1e-9);
-	assert(fabs(trail.nodes[0].y - saved.y) < 1e-9);
-	assert(trail.updated.tv_nsec == stamp(150).tv_nsec);
+	assert(fabs(trail.nodes[0].x - expected.x) < 1e-9);
+	assert(fabs(trail.nodes[0].y - expected.y) < 1e-9);
+	assert(trail.updated.tv_sec == stamp(160).tv_sec &&
+	       trail.updated.tv_nsec == stamp(160).tv_nsec);
 	advance(176);
-	assert(trail.nodes[0].x != saved.x || trail.nodes[0].y != saved.y);
+	assert(trail.nodes[0].x != expected.x || trail.nodes[0].y != expected.y);
 	advance(1000); settled();
 
 	/* Exponential arc-length retraction is independent of frame partition. */
@@ -146,18 +149,56 @@ timing(void)
 	advance(300); settled();
 }
 
+static void clearbuffer(void);
+
 static void
 contexts(void)
 {
 	/* Hiding the cursor is a per-frame decision, not a snapping context: TUIs
-	 * hide it across redraws, so the recorded position (and an animation in
-	 * flight) must survive a frame that lands inside the hidden phase. */
-	jump(); win.mode |= MODE_HIDE; trailprepare();
-	assert(trail.valid && trail.active);
-	paint(180);
-	assert(trail.valid && !trail.active && !trail.painted && trail.count == 1);
+	 * hide it across redraws, so the recorded position and any animation in
+	 * flight survive a frame that lands inside the hidden phase while asking
+	 * for at most one cleanup frame to erase the previously painted trail. */
+	clearbuffer(); jump(); paint(130); assert(trail.painted);
+	win.mode |= MODE_HIDE; assert(trailneedsframe());
+	trailprepare(); assert(trail.valid && trail.active);
+	paint(150);
+	assert(trail.valid && trail.active && !trail.painted && trail.count == 2);
+	assert(!trailneedsframe());
+
+	/* Short MODE_HIDE + move preserves the prior leg and appends the new one. */
+	win.mode &= ~MODE_HIDE; assert(trailneedsframe());
+	update(1, 8, 180, blank);
+	assert(trail.active && trail.count == 3);
+	clearbuffer(); paint(180); assert(trail.painted);
+
+	/* Short MODE_HIDE without move resumes decaying. */
+	jump(); win.mode |= MODE_HIDE; trailprepare(); paint(150);
+	assert(!trailneedsframe());
+	win.mode &= ~MODE_HIDE; assert(trailneedsframe());
+	update(14, 6, 180, blank);
+	assert(trail.active && trail.count == 2);
+	clearbuffer(); paint(180); assert(trail.painted);
+
+	/* Long MODE_HIDE without move expires cleanly (no zombie trail). */
+	jump(); win.mode |= MODE_HIDE; trailprepare(); paint(150);
 	assert(!trailneedsframe());
 	win.mode &= ~MODE_HIDE;
+	update(14, 6, 5000, blank);
+	assert(trail.valid && !trail.active && trail.count == 1 && !trailneedsframe());
+	clearbuffer(); paint(5000); assert(!trail.painted);
+
+	/* Long MODE_HIDE + move starts a fresh trail from the resting position. */
+	jump(); TrailNode rest = trailnode_from_rect(trail.target);
+	win.mode |= MODE_HIDE; trailprepare(); paint(150);
+	assert(!trailneedsframe());
+	win.mode &= ~MODE_HIDE;
+	update(1, 8, 5000, blank);
+	assert(trail.active && trail.count == 2);
+	assert(fabs(trail.nodes[0].x - rest.x) < 1e-9 &&
+	       fabs(trail.nodes[0].y - rest.y) < 1e-9);
+	assert(trail.updated.tv_sec == stamp(5000).tv_sec &&
+	       trail.updated.tv_nsec == stamp(5000).tv_nsec);
+	clearbuffer(); paint(5000); assert(trail.painted && trail.active);
 	jump(); focusout(); assert(!trail.active && !trail.valid && !trail.count);
 	jump(); ime.preedit = "preedit"; trailprepare();
 	assert(!trail.active); ime.preedit = NULL;
@@ -291,6 +332,28 @@ restyles(void)
 	assert(trail.nodes[0].w == cursorthickness);
 	update(ox + 4, oy, 300, blank);
 	assert(trail.active && trail.count == 2);
+
+	/* In-flight style change (2 -> 1) followed by a sub-threshold move
+	 * keeps the active ribbon alive and chains the prompt move onto it. */
+	jump();
+	win.cursor = 1;
+	update(14, 6, 130, blank);
+	assert(trail.active && trail.count == 2);
+	clearbuffer(); paint(130); assert(trail.painted);
+	update(15, 6, 160, blank);
+	assert(trail.active && trail.count == 3);
+	clearbuffer(); paint(160); assert(trail.painted);
+
+	/* In-flight block-to-bar shape change (2 -> 6) updates only the head
+	 * node's geometry without cancelling the active trail. */
+	jump();
+	win.cursor = 6;
+	update(14, 6, 130, blank);
+	assert(trail.active && trail.count == 2);
+	assert(trail.nodes[1].w == cursorthickness && trail.nodes[0].w == win.cw);
+	clearbuffer(); paint(130); assert(trail.painted);
+	trailprepare();
+	advance(1000); settled();
 }
 
 static void

@@ -42,34 +42,42 @@ patches.h:
 	$(CC) $(STCFLAGS) -I$(PROTODIR) -c -o $@ $<
 
 # protocol generation
-$(PROTODIR)/xdg-shell-client-protocol.h $(PROTODIR)/xdg-shell-protocol.c: $(PROTODIR)
-	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(PROTODIR)/xdg-shell-client-protocol.h
-	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $(PROTODIR)/xdg-shell-protocol.c
-$(PROTODIR)/xdg-decoration-unstable-v1-client-protocol.h $(PROTODIR)/xdg-decoration-unstable-v1-protocol.c: $(PROTODIR)
-	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml $(PROTODIR)/xdg-decoration-unstable-v1-client-protocol.h
-	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml $(PROTODIR)/xdg-decoration-unstable-v1-protocol.c
-$(PROTODIR)/primary-selection-unstable-v1-client-protocol.h $(PROTODIR)/primary-selection-unstable-v1-protocol.c: $(PROTODIR)
-	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/unstable/primary-selection/primary-selection-unstable-v1.xml $(PROTODIR)/primary-selection-unstable-v1-client-protocol.h
-	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/unstable/primary-selection/primary-selection-unstable-v1.xml $(PROTODIR)/primary-selection-unstable-v1-protocol.c
-$(PROTODIR)/viewporter-client-protocol.h $(PROTODIR)/viewporter-protocol.c: $(PROTODIR)
-	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/stable/viewporter/viewporter.xml $(PROTODIR)/viewporter-client-protocol.h
-	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/stable/viewporter/viewporter.xml $(PROTODIR)/viewporter-protocol.c
-$(PROTODIR)/fractional-scale-v1-client-protocol.h $(PROTODIR)/fractional-scale-v1-protocol.c: $(PROTODIR)
-	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/staging/fractional-scale/fractional-scale-v1.xml $(PROTODIR)/fractional-scale-v1-client-protocol.h
-	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/staging/fractional-scale/fractional-scale-v1.xml $(PROTODIR)/fractional-scale-v1-protocol.c
-$(PROTODIR)/tablet-v2-client-protocol.h $(PROTODIR)/tablet-v2-protocol.c: $(PROTODIR)
-	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/stable/tablet/tablet-v2.xml $(PROTODIR)/tablet-v2-client-protocol.h
-	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/stable/tablet/tablet-v2.xml $(PROTODIR)/tablet-v2-protocol.c
-$(PROTODIR)/cursor-shape-v1-client-protocol.h $(PROTODIR)/cursor-shape-v1-protocol.c: $(PROTODIR)
-	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/staging/cursor-shape/cursor-shape-v1.xml $(PROTODIR)/cursor-shape-v1-client-protocol.h
-	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/staging/cursor-shape/cursor-shape-v1.xml $(PROTODIR)/cursor-shape-v1-protocol.c
-$(PROTODIR)/xdg-system-bell-v1-client-protocol.h $(PROTODIR)/xdg-system-bell-v1-protocol.c: $(PROTODIR)
-	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/staging/xdg-system-bell/xdg-system-bell-v1.xml $(PROTODIR)/xdg-system-bell-v1-client-protocol.h
-	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/staging/xdg-system-bell/xdg-system-bell-v1.xml $(PROTODIR)/xdg-system-bell-v1-protocol.c
-
-$(PROTODIR)/text-input-unstable-v3-client-protocol.h $(PROTODIR)/text-input-unstable-v3-protocol.c: $(PROTODIR)
-	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/unstable/text-input/text-input-unstable-v3.xml $(PROTODIR)/text-input-unstable-v3-client-protocol.h
-	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/unstable/text-input/text-input-unstable-v3.xml $(PROTODIR)/text-input-unstable-v3-protocol.c
+$(PROTODIR)/xdg-shell-client-protocol.h: $(PROTODIR)
+	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $@
+$(PROTODIR)/xdg-shell-protocol.c: $(PROTODIR)
+	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml $@
+$(PROTODIR)/xdg-decoration-unstable-v1-client-protocol.h: $(PROTODIR)
+	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml $@
+$(PROTODIR)/xdg-decoration-unstable-v1-protocol.c: $(PROTODIR)
+	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml $@
+$(PROTODIR)/primary-selection-unstable-v1-client-protocol.h: $(PROTODIR)
+	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/unstable/primary-selection/primary-selection-unstable-v1.xml $@
+$(PROTODIR)/primary-selection-unstable-v1-protocol.c: $(PROTODIR)
+	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/unstable/primary-selection/primary-selection-unstable-v1.xml $@
+$(PROTODIR)/viewporter-client-protocol.h: $(PROTODIR)
+	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/stable/viewporter/viewporter.xml $@
+$(PROTODIR)/viewporter-protocol.c: $(PROTODIR)
+	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/stable/viewporter/viewporter.xml $@
+$(PROTODIR)/fractional-scale-v1-client-protocol.h: $(PROTODIR)
+	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/staging/fractional-scale/fractional-scale-v1.xml $@
+$(PROTODIR)/fractional-scale-v1-protocol.c: $(PROTODIR)
+	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/staging/fractional-scale/fractional-scale-v1.xml $@
+$(PROTODIR)/tablet-v2-client-protocol.h: $(PROTODIR)
+	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/stable/tablet/tablet-v2.xml $@
+$(PROTODIR)/tablet-v2-protocol.c: $(PROTODIR)
+	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/stable/tablet/tablet-v2.xml $@
+$(PROTODIR)/cursor-shape-v1-client-protocol.h: $(PROTODIR)
+	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/staging/cursor-shape/cursor-shape-v1.xml $@
+$(PROTODIR)/cursor-shape-v1-protocol.c: $(PROTODIR)
+	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/staging/cursor-shape/cursor-shape-v1.xml $@
+$(PROTODIR)/xdg-system-bell-v1-client-protocol.h: $(PROTODIR)
+	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/staging/xdg-system-bell/xdg-system-bell-v1.xml $@
+$(PROTODIR)/xdg-system-bell-v1-protocol.c: $(PROTODIR)
+	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/staging/xdg-system-bell/xdg-system-bell-v1.xml $@
+$(PROTODIR)/text-input-unstable-v3-client-protocol.h: $(PROTODIR)
+	$(WAYLAND_SCANNER) client-header $(WAYLAND_PROTOCOLS)/unstable/text-input/text-input-unstable-v3.xml $@
+$(PROTODIR)/text-input-unstable-v3-protocol.c: $(PROTODIR)
+	$(WAYLAND_SCANNER) private-code $(WAYLAND_PROTOCOLS)/unstable/text-input/text-input-unstable-v3.xml $@
 
 $(PROTODIR):
 	mkdir -p $(PROTODIR)
