@@ -20,10 +20,6 @@ KITTY_GRAPHICS_C = kitty_graphics.c
 KITTY_GRAPHICS_INCS = `$(PKG_CONFIG) --cflags zlib libpng`
 KITTY_GRAPHICS_LIBS = `$(PKG_CONFIG) --libs zlib libpng`
 
-# netwmicon patch: on Wayland the icon is resolved from the desktop entry
-# (app_id), no image library is needed.
-NETWMICON_LIBS =
-
 # includes and libs
 # fcft's public header only requires pixman. Some distributions omit tllist's
 # pkg-config file (a private, header-only build dependency), so use -lfcft
@@ -38,7 +34,7 @@ LIBS = -lm -lutil -lrt \
        `$(PKG_CONFIG) --libs wayland-client wayland-cursor xkbcommon` \
        `$(PKG_CONFIG) --libs fontconfig` \
        `$(PKG_CONFIG) --libs freetype2` \
-       $(NETWMICON_LIBS) $(FCFT_LIBS) $(KITTY_GRAPHICS_LIBS)
+       $(FCFT_LIBS) $(KITTY_GRAPHICS_LIBS)
 
 # flags
 CFLAGS = -O2 -march=native -flto

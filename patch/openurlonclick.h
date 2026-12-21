@@ -5,4 +5,3 @@ static inline void restoremousecursor(void) {
 		wlsetpointer(POINTER_TEXT);
 }
 void clearurl(void);
-static void openUrlOnClick(int col, int row, char* url_opener);

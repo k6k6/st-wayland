@@ -49,14 +49,20 @@ st \- simple terminal
 .RI [ stty_args ...]
 .SH DESCRIPTION
 .B st
-is a simple terminal emulator.
+is a simple native Wayland terminal emulator.
 .SH OPTIONS
 .TP
 .B \-a
 disable alternate screens in terminal
 .TP
+.BI \-A " alpha"
+sets background opacity when ALPHA_PATCH is enabled.
+.TP
 .BI \-c " class"
-defines the window class (default $TERM).
+sets the Wayland app_id (default st).
+.TP
+.BI \-d " path"
+sets the working directory when WORKINGDIR_PATCH is enabled.
 .TP
 .BI \-f " font"
 defines the
@@ -64,16 +70,17 @@ defines the
 to use when st is run.
 .TP
 .BI \-g " geometry"
-defines the X11 geometry string.
-The form is [=][<cols>{xX}<rows>][{+-}<xoffset>{+-}<yoffset>]. See
-.BR XParseGeometry (3)
-for further details.
+requests the initial size in columns and rows (for example 120x40).
+Legacy position offsets are accepted but ignored; the compositor controls placement.
+.TP
+.BI \-G " geometry"
+requests an initial pixel size when ANYGEOMETRY_PATCH is enabled.
 .TP
 .B \-i
-will fixate the position given with the -g option.
+is accepted for compatibility; Wayland positioning is controlled by the compositor.
 .TP
 .BI \-n " name"
-defines the window instance name (default $TERM).
+sets the app_id when -c is not supplied (default st).
 .TP
 .BI \-o " iofile"
 writes all the I/O to
@@ -88,8 +95,7 @@ defines the window title (default 'st').
 defines the window title (default 'st').
 .TP
 .BI \-w " windowid"
-embeds st within the window identified by
-.I windowid
+is accepted for compatibility but does not embed a Wayland window.
 .TP
 .BI \-l " line"
 use a tty
@@ -124,6 +130,7 @@ This option is only intended for compatibility,
 and all the remaining arguments are used as a command
 even without it.
 .SH SHORTCUTS
+The following are upstream defaults; actual bindings are defined in config.h.
 .TP
 .B Break
 Send a break in the serial line.
@@ -168,7 +175,6 @@ See the LICENSE file for the authors.
 .SH LICENSE
 See the LICENSE file for the terms of redistribution.
 .SH SEE ALSO
-.BR tabbed (1),
 .BR utmp (1),
 .BR stty (1),
 .BR scroll (1)

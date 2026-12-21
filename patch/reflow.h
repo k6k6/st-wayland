@@ -13,9 +13,6 @@ typedef struct {
 	Line line;
 	int stored;
 } LineView;
-static LineView tlineview(int);
-static const Glyph *tviewcell(LineView, int);
-static int tviewlen(LineView);
 
 /* term.dirty is indexed by rows of the view, which term.scr moves over the screen */
 #define TDIRTLINE(y) do { \
@@ -30,27 +27,9 @@ static int tviewlen(LineView);
 	} \
 } while (0);
 
-static int tiswrapped(Line line);
-static size_t tgetline(char *, const Glyph *);
-static inline int regionselected(int, int, int, int);
-static void tloaddefscreen(int, int);
-static void tloadaltscreen(int, int);
-static void selmove(int);
-static inline void tclearglyph(Glyph *, int);
-static void treflow(int, int);
-static void rscrolldown(int);
-static void tresizedef(int, int);
-static void tresizealt(int, int);
 void tfreehist(void);
 void kscrolldown(const Arg *);
 void kscrollup(const Arg *);
-static void tscrolldirt(int, int, int);
-static void tscrollup(int, int, int, int);
-static void tclearregion(int, int, int, int, int);
-static void tdeletechar(int);
-static int tlinelen(Line len);
-static char * tgetglyphs(char *buf, const Glyph *gp, const Glyph *lgp);
-static void selscroll(int, int, int);
 
 typedef struct {
 	 uint b;

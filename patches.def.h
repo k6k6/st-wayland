@@ -274,17 +274,6 @@
  */
 #define MONOCHROME_PATCH 0
 
-/* This patch sets the _NET_WM_ICON X property with an icon that is read from a .png file.
- * This patch depends on the GD Graphics Library and headers to compile.
- * You need to uncomment the corresponding lines in config.mk to use the gd library.
- *
- * The default location for the .png file is:
- *    - /usr/local/share/pixmaps/st.png
- *
- * https://st.suckless.org/patches/netwmicon/
- */
-#define NETWMICON_PATCH 1
-
 /* This patch sets the _NET_WM_ICON X property with an icon that is read from a farbfeld image.
  * The benefit of this patch is that you do not need an additional dependency on an external
  * library to read and convert the farbfeld image.

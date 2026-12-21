@@ -217,7 +217,7 @@ detecturl(int col, int row, int draw)
 }
 #endif // REFLOW_PATCH
 
-void
+static void
 openUrlOnClick(int col, int row, char* url_opener)
 {
 	char *url = detecturl(col, row, 1);

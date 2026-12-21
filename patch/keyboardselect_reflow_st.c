@@ -492,7 +492,7 @@ kbds_drawcursor(void)
 int
 kbds_keyboardhandler(KeySym ksym, char *buf, int len, int forcequit)
 {
-	int i, q, dy, eol, islast, prevscr, count, wrap;
+	int i, q, dy, eol, islast, prevscr, count;
 	int alt = IS_SET(MODE_ALTSCREEN);
 	Line line;
 	Rune u;

@@ -242,7 +242,6 @@ kgr_free_placement_scaled(KittyGraphics *g, KittyPlacement *p)
 	p->scaled_gen = 0;
 }
 
-static int kgr_is_placement_visible(const KittyPlacement *p);
 static void kgr_unlink_image(KittyGraphics *g, KittyImage *im);
 static KittyImage *kgr_find_image_by_seq(KittyGraphics *g, uint64_t seq);
 static int kgr_row_has_placeholder(int y);
@@ -514,12 +513,6 @@ kgr_is_placement_visible_g(KittyGraphics *g, const KittyPlacement *p)
 		return 0;
 	return py + eff_rows > 0 && py < term.row &&
 	       px + eff_cols > 0 && px < term.col;
-}
-
-static int
-kgr_is_placement_visible(const KittyPlacement *p)
-{
-	return kgr_is_placement_visible_g(term.kgr, p);
 }
 
 void

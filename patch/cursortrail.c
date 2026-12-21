@@ -75,7 +75,7 @@ trailprepare(void)
 	int top, y1, y2, y, row;
 
 	/* Called only AFTER startframe succeeds. Thus animation-only dirty bits
-	 * can never leak into tty parsing (notably sixel pruning) while waiting
+	 * can never leak into tty parsing (notably graphics pruning) while waiting
 	 * for a free buffer. The ordinary row redraw restores ligatures too. */
 	trail.seen = 0;
 	if (trailgone())

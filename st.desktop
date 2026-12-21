@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=st
-Comment=st is a simple terminal implementation for X
+Comment=Simple Wayland terminal
 Exec=st
 Icon=st
 Terminal=false

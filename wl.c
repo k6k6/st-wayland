@@ -2950,11 +2950,6 @@ xunloadfonts(void)
 /*
  * Wayland listeners
  */
-static void
-noop(void)
-{
-}
-
 /* xdg_wm_base */
 static void
 wmbase_ping(void *data, struct xdg_wm_base *wmbase, uint32_t serial)
@@ -4045,10 +4040,6 @@ xinit(int cols, int rows)
 	xw.specbuf = xmalloc(cols * sizeof(GlyphFontSpec));
 	#endif // LIGATURES_PATCH
 
-	#if NETWMICON_PATCH
-	setnetwmicon();
-	#endif // NETWMICON_PATCH
-
 	win.mode = MODE_NUMLOCK;
 	resettitle();
 	xhints();
@@ -4081,6 +4072,7 @@ xmakeglyphfontspecs(GlyphFontSpec *specs, const Glyph *glyphs, int len, int x, i
 }
 
 #if UNDERCURL_PATCH
+#if UNDERCURL_STYLE == UNDERCURL_SPIKY
 static int isSlopeRising (int x, int iPoint, int waveWidth)
 {
 	//    .     .     .     .
@@ -4097,6 +4089,8 @@ static int isSlopeRising (int x, int iPoint, int waveWidth)
 	return (absSlope % 2);
 }
 
+#endif // UNDERCURL_STYLE == UNDERCURL_SPIKY
+#if UNDERCURL_STYLE == UNDERCURL_CAPPED
 static int getSlope (int x, int iPoint, int waveWidth)
 {
 	// Sizes: Caps are half width of slopes
@@ -4125,6 +4119,8 @@ static int getSlope (int x, int iPoint, int waveWidth)
 
 	return pointType;
 }
+
+#endif // UNDERCURL_STYLE == UNDERCURL_CAPPED
 
 typedef struct { float x, y; } UPoint;
 

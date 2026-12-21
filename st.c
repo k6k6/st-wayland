@@ -250,6 +250,40 @@ static const Rune utfmax[UTF_SIZ + 1] = {0x10FFFF, 0x7F, 0x7FF, 0xFFFF, 0x10FFFF
 
 #include "patch/st_include.h"
 
+#if REFLOW_PATCH
+static LineView tlineview(int);
+static const Glyph *tviewcell(LineView, int);
+static int tviewlen(LineView);
+static int tiswrapped(Line line);
+static size_t tgetline(char *, const Glyph *);
+static inline int regionselected(int, int, int, int);
+static void tloaddefscreen(int, int);
+static void tloadaltscreen(int, int);
+static void selmove(int);
+static inline void tclearglyph(Glyph *, int);
+static void treflow(int, int);
+static void rscrolldown(int);
+static void tresizedef(int, int);
+static void tresizealt(int, int);
+static void tscrolldirt(int, int, int);
+static void tscrollup(int, int, int, int);
+static void tclearregion(int, int, int, int, int);
+static void tdeletechar(int);
+static int tlinelen(Line len);
+static char * tgetglyphs(char *buf, const Glyph *gp, const Glyph *lgp);
+static void selscroll(int, int, int);
+#endif // REFLOW_PATCH
+#if SYNC_PATCH
+static int su = 0;
+static int twrite_aborted = 0;
+
+static void tsync_begin();
+static void tsync_end();
+#endif // SYNC_PATCH
+#if KITTY_MULTI_CURSOR_PATCH
+#include "patch/multicursor.h"
+#endif // KITTY_MULTI_CURSOR_PATCH
+
 ssize_t
 xwrite(int fd, const char *s, size_t len)
 {
@@ -2102,7 +2136,9 @@ tsetscroll(int t, int b)
 void
 tsetmode(int priv, int set, const int *args, int narg)
 {
+	#if !REFLOW_PATCH
 	int alt;
+	#endif // !REFLOW_PATCH
 	const int *lim;
 
 	for (lim = args + narg; args < lim; ++args) {
@@ -2268,11 +2304,13 @@ csihandle(void)
 	#if REFLOW_PATCH
 	int x;
 	#endif // REFLOW_PATCH
+	#if !REFLOW_PATCH
 	#if COLUMNS_PATCH
 	int maxcol = term.maxcol;
 	#else
 	int maxcol = term.col;
 	#endif // COLUMNS_PATCH
+	#endif // !REFLOW_PATCH
 
 	#if KITTY_KEYBOARD_PATCH
 	if (tkittykbdctl())
