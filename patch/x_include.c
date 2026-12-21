@@ -28,11 +28,6 @@
 #elif KEYBOARDSELECT_PATCH
 #include "keyboardselect_x.c"
 #endif
-#if NETWMICON_FF_PATCH
-#include "netwmicon_ff.c"
-#elif NETWMICON_LEGACY_PATCH
-#include "netwmicon_legacy.c"
-#endif
 #if OPEN_SELECTED_TEXT_PATCH
 #include "openselectedtext.c"
 #endif

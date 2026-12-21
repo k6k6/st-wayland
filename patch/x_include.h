@@ -26,12 +26,6 @@
 #elif KEYBOARDSELECT_PATCH
 #include "keyboardselect_x.h"
 #endif
-#if NETWMICON_LEGACY_PATCH
-#include "netwmicon_icon.h"
-#endif
-#if NETWMICON_FF_PATCH || NETWMICON_LEGACY_PATCH
-#include "netwmicon.h"
-#endif
 #if OPEN_SELECTED_TEXT_PATCH
 #include "openselectedtext.h"
 #endif

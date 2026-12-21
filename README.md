@@ -38,7 +38,7 @@ python3 -B tools/bench_test.py
 ```
 
 多数测试不连接桌面；`selection_sigpipe_test.sh` 使用独立 headless mangowm，
-缺少合成器或所需协议时会跳过。Cursor trail 的 Kitty 源码对照缺少参考源码时也会跳过。
+缺少合成器或所需协议时会跳过。
 Sanitizer 用法和测量边界见 [OPTIMIZATIONS.md](OPTIMIZATIONS.md)。
 
 ## 文档
