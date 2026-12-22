@@ -7,7 +7,7 @@
 #undef main
 #include <assert.h>
 
-static char out[256];
+static char out[16384];
 static int outlen;
 
 void
@@ -58,6 +58,61 @@ show(const char *s)
 			fputc(*s, stderr);
 }
 
+enum { ESC = 1, K1 = 2, BS = 14, TAB = 15, ENTER = 28, LCTRL = 29, A = 30,
+       LSHIFT = 42, C = 46, LALT = 56, SPACE = 57, F1 = 59, F3 = 61, F5 = 63,
+       KP1 = 79, KPENTER = 96, UP = 103, LEFT = 105, DEL = 111, LBRACKET = 26 };
+#define E "\033["
+
+static void
+chkdirentext(const char *text, int len, const char *want)
+{
+	flags = 27;
+	setmods("");
+	kittyreset();
+	outlen = 0;
+	out[0] = '\0';
+	kittykey(A + 8, XKB_KEY_a, 0, text, len, KK_PRESS);
+	if (strcmp(out, want)) {
+		fprintf(stderr, "direct text press: got '");
+		show(out);
+		fputs("' want '", stderr);
+		show(want);
+		fputs("'\n", stderr);
+		fails++;
+	}
+	outlen = 0;
+	out[0] = '\0';
+	kittyrelease(A + 8);
+	if (strcmp(out, E"97;1:3u")) {
+		fprintf(stderr, "direct text release: got '");
+		show(out);
+		fputs("' want '", stderr);
+		show(E"97;1:3u");
+		fputs("'\n", stderr);
+		fails++;
+	}
+	kittyreset();
+}
+
+static void
+chkime(int f, const char *text)
+{
+	flags = f;
+	setmods("");
+	outlen = 0;
+	out[0] = '\0';
+	textinput_commit(NULL, NULL, text);
+	textinput_done(NULL, NULL, 1);
+	if (strcmp(out, text) || ime.pcommit != NULL) {
+		fprintf(stderr, "IME commit flags %d: got '", f);
+		show(out);
+		fputs("' want '", stderr);
+		show(text);
+		fputs("'\n", stderr);
+		fails++;
+	}
+}
+
 /* press, repeat and release evdev key `code` and compare what the tty got */
 static void
 chk(int f, const char *mods, int code, const char *press, const char *repeat,
@@ -93,10 +148,6 @@ chk(int f, const char *mods, int code, const char *press, const char *repeat,
 	assert(kittynheld == 0);
 }
 
-enum { ESC = 1, K1 = 2, BS = 14, TAB = 15, ENTER = 28, LCTRL = 29, A = 30,
-       LSHIFT = 42, C = 46, LALT = 56, SPACE = 57, F1 = 59, F3 = 61, F5 = 63,
-       KP1 = 79, KPENTER = 96, UP = 103, LEFT = 105, DEL = 111, LBRACKET = 26 };
-#define E "\033["
 
 int
 main(void)
@@ -177,9 +228,89 @@ main(void)
 	chk(11, "", LCTRL, E"57442;5u", E"57442;5:2u", E"57442;1:3u");
 	chk(11, "Shift", LCTRL, E"57442;6u", E"57442;6:2u", E"57442;2:3u");
 
+	/* flags 1|2|8|16: associated text in the third field */
+	chk(27, "", A, E"97;;97u", E"97;1:2;97u", E"97;1:3u");
+	chk(27, "Shift", A, E"97;2;65u", E"97;2:2;65u", E"97;2:3u");
+	chk(27, "Caps", A, E"97;65;65u", E"97;65:2;65u", E"97;65:3u");
+	chk(27, "Control", A, E"97;5u", E"97;5:2u", E"97;5:3u");
+	chk(27, "Mod1", A, E"97;3u", E"97;3:2u", E"97;3:3u");
+	chk(27, "Mod4", A, E"97;9u", E"97;9:2u", E"97;9:3u");
+	chk(27, "Shift Control", A, E"97;6u", E"97;6:2u", E"97;6:3u");
+	chk(27, "", SPACE, E"32;;32u", E"32;1:2;32u", E"32;1:3u");
+	chk(27, "", ENTER, E"13u", E"13;1:2u", E"13;1:3u");
+	chk(27, "", TAB, E"9u", E"9;1:2u", E"9;1:3u");
+	chk(27, "", BS, E"127u", E"127;1:2u", E"127;1:3u");
+	chk(27, "Control", BS, E"127;5u", E"127;5:2u", E"127;5:3u");
+	chk(27, "Num", KP1, E"57400;129;49u", E"57400;129:2;49u", E"57400;129:3u");
+	chk(27, "", LSHIFT, E"57441;2u", E"57441;2:2u", E"57441;1:3u");
+
+	/* flag 16 without flag 8 keeps standalone text, and controls stay bare */
+	chk(16, "", A, "a", "a", "");
+	chk(17, "Control", A, E"97;5u", E"97;5u", "");
+	chk(24, "", A, E"97;;97u", E"97;;97u", "");
+	chk(24, "Shift", A, E"97;2;65u", E"97;2;65u", "");
+
 	/* protocol off: legacy tables, and no release for a key pressed so */
 	chk(0, "", A, "a", "a", "");
 	chk(0, "", UP, E"A", E"A", "");
+
+	/* multi-code-point and non-ASCII associated text uses code points */
+	chkdirentext("\303\251a", 3, E"97;;233:97u");
+	chkdirentext("\344\270\255\346\226\207", 6, E"97;;20013:25991u");
+	chkdirentext("\360\237\230\200", 4, E"97;;128512u");
+	chkdirentext("\364\217\277\277", 4, E"97;;1114111u");
+
+	/* long associated text must not truncate or risk snprintf overflow */
+	{
+		char longtext[301], longwant[4096];
+		int i, p = snprintf(longwant, sizeof longwant, E"97;;");
+
+		memset(longtext, 'a', 300);
+		longtext[300] = '\0';
+		for (i = 0; i < 300; i++)
+			p += snprintf(longwant + p, sizeof longwant - p, i ? ":97" : "97");
+		snprintf(longwant + p, sizeof longwant - p, "u");
+		chkdirentext(longtext, 300, longwant);
+	}
+
+	/* malformed UTF-8 is rejected: overlong, surrogate, >10FFFF, truncated,
+	 * bad continuation and stray continuation bytes yield no text field */
+	{
+		static const struct {
+			const char *text;
+			int len;
+		} bad[] = {
+			{ "\300\257", 2 },
+			{ "\340\200\200", 3 },
+			{ "\355\240\200", 3 },
+			{ "\364\220\200\200", 4 },
+			{ "\360\237\230", 3 },
+			{ "\303\050", 2 },
+			{ "\200", 1 },
+		};
+		size_t i;
+
+		for (i = 0; i < LEN(bad); i++)
+			chkdirentext(bad[i].text, bad[i].len, E"97u");
+		/* invalid bytes inside otherwise valid text are skipped */
+		chkdirentext("a\300\257" "b", 4, E"97;;97:98u");
+	}
+
+	/* IME commit text is raw and unchanged under flags 27 and 0 */
+	{
+		static const char *texts[] = {
+			"Hello, world!",
+			"\344\270\255\346\226\207\350\276\223\345\205\245",
+			"\360\237\230\200\360\237\232\200",
+			"Hello \344\270\255\346\226\207 \360\237\230\200",
+		};
+		static const int fs[] = { 0, 27 };
+		size_t i, j;
+
+		for (i = 0; i < LEN(fs); i++)
+			for (j = 0; j < LEN(texts); j++)
+				chkime(fs[i], texts[j]);
+	}
 
 	/* a press seen under the protocol is released under it, once */
 	flags = 3;

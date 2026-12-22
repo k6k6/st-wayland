@@ -1117,6 +1117,7 @@ tswapscreen(void)
 	term.kgr = term.kgr_alt;
 	term.kgr_alt = kg;
 	#endif // KITTY_GRAPHICS_PATCH
+	xpointerrefresh();
 }
 
 char *

@@ -204,6 +204,8 @@ static void usage(void);
 Term term;
 DC dc;
 XWindow xw;
+/* local st pointer request (text/url/hidden), before app OSC 22 layer */
+static int pointerlocal = POINTER_TEXT;
 XSelection xsel;
 TermWindow win;
 
@@ -3356,8 +3358,10 @@ pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial,
 	xw.ptrx = wl_fixed_to_double(sx) * xw.scale;
 	xw.ptry = wl_fixed_to_double(sy) * xw.scale;
 	/* the cursor image must be set on every enter */
+	if (pointerlocal == POINTER_LINK)
+		pointerlocal = POINTER_TEXT;
 	xw.pointershape = -1;
-	wlsetpointer(IS_SET(MODE_MOUSE) ? POINTER_TEXT : POINTER_TEXT);
+	wlsetpointer(pointerlocal);
 }
 
 static void
@@ -3564,43 +3568,195 @@ static const struct wl_pointer_listener pointerlistener = {
 	.axis_relative_direction = pointer_axis_relative_direction,
 };
 
+static const char *const pointer_theme_aliases[POINTER_CSS_COUNT][5] = {
+	[POINTER_CSS_ALIAS] = { "alias", "dnd-link", NULL },
+	[POINTER_CSS_CELL] = { "cell", "plus", "cross", NULL },
+	[POINTER_CSS_COPY] = { "copy", "dnd-copy", NULL },
+	[POINTER_CSS_CROSSHAIR] = { "crosshair", "tcross", NULL },
+	[POINTER_CSS_DEFAULT] = { "default", "left_ptr", "arrow", NULL },
+	[POINTER_CSS_E_RESIZE] = { "e-resize", "right_side", NULL },
+	[POINTER_CSS_EW_RESIZE] = { "ew-resize", "sb_h_double_arrow", "split_h", NULL },
+	[POINTER_CSS_GRAB] = { "grab", "openhand", "hand1", NULL },
+	[POINTER_CSS_GRABBING] = { "grabbing", "closedhand", "dnd-none", NULL },
+	[POINTER_CSS_HELP] = { "help", "question_arrow", "whats_this", NULL },
+	[POINTER_CSS_MOVE] = { "move", "fleur", "pointer-move", NULL },
+	[POINTER_CSS_N_RESIZE] = { "n-resize", "top_side", NULL },
+	[POINTER_CSS_NE_RESIZE] = { "ne-resize", "top_right_corner", NULL },
+	[POINTER_CSS_NESW_RESIZE] = { "nesw-resize", "size_bdiag", "size-bdiag", NULL },
+	[POINTER_CSS_NO_DROP] = { "no-drop", "dnd-no-drop", NULL },
+	[POINTER_CSS_NOT_ALLOWED] = { "not-allowed", "forbidden", "crossed_circle", NULL },
+	[POINTER_CSS_NS_RESIZE] = { "ns-resize", "sb_v_double_arrow", "split_v", NULL },
+	[POINTER_CSS_NW_RESIZE] = { "nw-resize", "top_left_corner", NULL },
+	[POINTER_CSS_NWSE_RESIZE] = { "nwse-resize", "size_fdiag", "size-fdiag", NULL },
+	[POINTER_CSS_POINTER] = { "pointer", "hand2", "hand", "pointing_hand", NULL },
+	[POINTER_CSS_PROGRESS] = { "progress", "left_ptr_watch", "half-busy", NULL },
+	[POINTER_CSS_S_RESIZE] = { "s-resize", "bottom_side", NULL },
+	[POINTER_CSS_SE_RESIZE] = { "se-resize", "bottom_right_corner", NULL },
+	[POINTER_CSS_SW_RESIZE] = { "sw-resize", "bottom_left_corner", NULL },
+	[POINTER_CSS_TEXT] = { "text", "xterm", "ibeam", NULL },
+	[POINTER_CSS_VERTICAL_TEXT] = { "vertical-text", NULL },
+	[POINTER_CSS_W_RESIZE] = { "w-resize", "left_side", NULL },
+	[POINTER_CSS_WAIT] = { "wait", "watch", "clock", NULL },
+	[POINTER_CSS_ZOOM_IN] = { "zoom-in", "zoom_in", NULL },
+	[POINTER_CSS_ZOOM_OUT] = { "zoom-out", "zoom_out", NULL },
+};
+
+static uint32_t
+pointercsscshape(int idx)
+{
+	switch (idx) {
+	case POINTER_CSS_ALIAS: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALIAS;
+	case POINTER_CSS_CELL: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CELL;
+	case POINTER_CSS_COPY: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COPY;
+	case POINTER_CSS_CROSSHAIR: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR;
+	case POINTER_CSS_DEFAULT: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
+	case POINTER_CSS_E_RESIZE: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE;
+	case POINTER_CSS_EW_RESIZE: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE;
+	case POINTER_CSS_GRAB: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB;
+	case POINTER_CSS_GRABBING: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING;
+	case POINTER_CSS_HELP: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_HELP;
+	case POINTER_CSS_MOVE: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_MOVE;
+	case POINTER_CSS_N_RESIZE: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_N_RESIZE;
+	case POINTER_CSS_NE_RESIZE: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NE_RESIZE;
+	case POINTER_CSS_NESW_RESIZE: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NESW_RESIZE;
+	case POINTER_CSS_NO_DROP: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NO_DROP;
+	case POINTER_CSS_NOT_ALLOWED: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NOT_ALLOWED;
+	case POINTER_CSS_NS_RESIZE: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE;
+	case POINTER_CSS_NW_RESIZE: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NW_RESIZE;
+	case POINTER_CSS_NWSE_RESIZE: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NWSE_RESIZE;
+	case POINTER_CSS_POINTER: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER;
+	case POINTER_CSS_PROGRESS: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_PROGRESS;
+	case POINTER_CSS_S_RESIZE: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_S_RESIZE;
+	case POINTER_CSS_SE_RESIZE: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE;
+	case POINTER_CSS_SW_RESIZE: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SW_RESIZE;
+	case POINTER_CSS_TEXT: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT;
+	case POINTER_CSS_VERTICAL_TEXT: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_VERTICAL_TEXT;
+	case POINTER_CSS_W_RESIZE: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_W_RESIZE;
+	case POINTER_CSS_WAIT: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_WAIT;
+	case POINTER_CSS_ZOOM_IN: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_IN;
+	case POINTER_CSS_ZOOM_OUT: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT;
+	default: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
+	}
+}
+
+/* Preserve st's pre-OSC22 native mapping for the local configured cursor.
+ * Application CSS shapes are mapped independently below. */
+static int
+pointerlocalcss(void)
+{
+	if (mouseshape) {
+		if (!strcmp(mouseshape, "text") || !strcmp(mouseshape, "xterm"))
+			return POINTER_CSS_TEXT;
+		if (!strcmp(mouseshape, "crosshair"))
+			return POINTER_CSS_CROSSHAIR;
+		if (!strcmp(mouseshape, "pointer") || !strcmp(mouseshape, "hand2"))
+			return POINTER_CSS_POINTER;
+	}
+	return POINTER_CSS_DEFAULT;
+}
+
+uint32_t
+wlpointercshapemap(int shape)
+{
+	if (shape == POINTER_LINK)
+		return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER;
+	if (shape == POINTER_TEXT)
+		return pointercsscshape(pointerlocalcss());
+	if (shape >= POINTER_APP_BASE && shape < POINTER_APP_BASE + POINTER_CSS_COUNT)
+		return pointercsscshape(shape - POINTER_APP_BASE);
+	return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
+}
+
+int
+wlpointerthemecandidates(int shape, const char **names, int max)
+{
+	int n = 0, idx = -1, i;
+
+	if (max <= 0)
+		return 0;
+	if (shape == POINTER_TEXT) {
+		if (mouseshape && *mouseshape)
+			names[n++] = mouseshape;
+		if (n < max) names[n++] = "text";
+		if (n < max) names[n++] = "xterm";
+		if (n < max) names[n++] = "default";
+		if (n < max) names[n++] = "left_ptr";
+	} else if (shape == POINTER_LINK) {
+		names[n++] = "pointer";
+		if (n < max) names[n++] = "hand2";
+		if (n < max) names[n++] = "hand1";
+		if (n < max) names[n++] = "default";
+		if (n < max) names[n++] = "left_ptr";
+	} else {
+		if (shape >= POINTER_APP_BASE &&
+		    shape < POINTER_APP_BASE + POINTER_CSS_COUNT)
+			idx = shape - POINTER_APP_BASE;
+		else if (shape == POINTER_DEFAULT)
+			idx = POINTER_CSS_DEFAULT;
+		if (idx >= 0) {
+			for (i = 0; i < LEN(pointer_theme_aliases[idx]) &&
+			     pointer_theme_aliases[idx][i] && n < max; i++)
+				names[n++] = pointer_theme_aliases[idx][i];
+		}
+		if (n < max) names[n++] = "default";
+		if (n < max) names[n++] = "left_ptr";
+	}
+	return n;
+}
+
+int
+xpointerfallback(int grabbed)
+{
+	int idx;
+	(void)grabbed;
+	if (xw.cshape)
+		return pointerlocalcss();
+	idx = tpointercssfromname(mouseshape, 1);
+	return idx >= 0 ? idx : POINTER_CSS_TEXT;
+}
+
+static int
+pointereffective(int local)
+{
+	int app;
+
+	if (local == POINTER_HIDDEN || local == POINTER_LINK)
+		return local;
+	if (local == POINTER_TEXT) {
+		app = tpointerappshape();
+		if (app >= 0)
+			return POINTER_APP_BASE + app;
+	}
+	return local;
+}
+
 void
 wlsetpointer(int shape)
 {
 	struct wl_cursor *cursor = NULL;
 	struct wl_cursor_image *image;
 	struct wl_buffer *buffer;
-	const char *names[3] = { NULL, NULL, NULL };
-	int i, size;
+	const char *names[8] = { NULL };
+	int i, n, size, effective;
 
-	if (!xw.pointer)
+	pointerlocal = shape;
+	effective = pointereffective(shape);
+	if (!xw.pointer) {
+		xw.pointershape = effective;
 		return;
-	if (shape == xw.pointershape)
+	}
+	if (effective == xw.pointershape)
 		return;
-	xw.pointershape = shape;
+	xw.pointershape = effective;
 
-	if (shape == POINTER_HIDDEN) {
+	if (effective == POINTER_HIDDEN) {
 		wl_pointer_set_cursor(xw.pointer, xw.pointerserial, NULL, 0, 0);
 		return;
 	}
 
 	if (xw.cshape) {
-		uint32_t s;
-		switch (shape) {
-		case POINTER_LINK: s = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER; break;
-		case POINTER_TEXT:
-			if (!strcmp(mouseshape, "text") || !strcmp(mouseshape, "xterm"))
-				s = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT;
-			else if (!strcmp(mouseshape, "crosshair"))
-				s = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR;
-			else if (!strcmp(mouseshape, "pointer") || !strcmp(mouseshape, "hand2"))
-				s = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER;
-			else
-				s = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
-			break;
-		default: s = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT; break;
-		}
-		wp_cursor_shape_device_v1_set_shape(xw.cshape, xw.pointerserial, s);
+		wp_cursor_shape_device_v1_set_shape(xw.cshape, xw.pointerserial,
+		                                   wlpointercshapemap(effective));
 		return;
 	}
 
@@ -3618,12 +3774,8 @@ wlsetpointer(int shape)
 	if (!xw.cursorsurface)
 		xw.cursorsurface = wl_compositor_create_surface(xw.compositor);
 
-	switch (shape) {
-	case POINTER_LINK: names[0] = "pointer"; names[1] = "hand2"; names[2] = "hand1"; break;
-	case POINTER_TEXT: names[0] = mouseshape; names[1] = "text"; names[2] = "xterm"; break;
-	default: names[0] = "default"; names[1] = "left_ptr"; break;
-	}
-	for (i = 0; i < 3 && names[i] && !cursor; i++)
+	n = wlpointerthemecandidates(effective, names, LEN(names));
+	for (i = 0; i < n && names[i] && !cursor; i++)
 		cursor = wl_cursor_theme_get_cursor(xw.cursortheme, names[i]);
 	if (!cursor || cursor->image_count < 1)
 		return;
@@ -3645,6 +3797,18 @@ wlsetpointer(int shape)
 	wl_surface_commit(xw.cursorsurface);
 	wl_pointer_set_cursor(xw.pointer, xw.pointerserial, xw.cursorsurface,
 			image->hotspot_x / outputscale, image->hotspot_y / outputscale);
+}
+
+void
+xpointerrefresh(void)
+{
+	wlsetpointer(pointerlocal);
+}
+
+void
+xpointerreset(void)
+{
+	wlsetpointer(pointerlocal);
 }
 
 /*
@@ -3954,6 +4118,7 @@ xinit(int cols, int rows)
 	xw.scale = 1.0;
 	xw.pointershape = -1;
 	xw.pointerisvisible = 1;
+	pointerlocal = POINTER_TEXT;
 	for (int i = 0; i < NSENDJOBS; i++)
 		sendjobs[i].fd = -1;
 

@@ -54,6 +54,11 @@ int xstartdraw(void);
 void xximspot(int, int);
 void xclearwin(void);
 void wlsetpointer(int);
+void xpointerrefresh(void);
+void xpointerreset(void);
+int xpointerfallback(int);
+uint32_t wlpointercshapemap(int);
+int wlpointerthemecandidates(int, const char **, int);
 #if KITTY_GRAPHICS_PATCH
 enum {
 	PASS_BG_DEFAULT    = 0,

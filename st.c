@@ -230,11 +230,17 @@ static CSIEscape csiescseq;
 #if KITTY_KEYBOARD_PATCH
 /* kitty keyboard protocol: current flags and stack, per screen */
 #define KITTYKBD_STACK 16
-#define KITTYKBD_FLAGS 11 /* 1 disambiguate, 2 event types, 8 all keys */
+#define KITTYKBD_FLAGS 27 /* 1 disambiguate, 2 event types, 8 all keys, 16 associated text */
 static struct KittyKbd {
 	uchar flags, depth, stack[KITTYKBD_STACK];
 } kittykbd[2];
 #endif // KITTY_KEYBOARD_PATCH
+/* OSC 22 pointer shape stacks, per screen */
+#define POINTER_STACK_SIZE 16
+static struct {
+	int count;
+	int stack[POINTER_STACK_SIZE]; /* CSS enum, or -1 for unspecified */
+} pointerstacks[2];
 static STREscape strescseq;
 static int iofd = 1;
 static int cmdfd;
@@ -1334,6 +1340,220 @@ tkittykbdctl(void)
 }
 #endif // KITTY_KEYBOARD_PATCH
 
+static const char *const pointer_css_names[POINTER_CSS_COUNT] = {
+	"alias", "cell", "copy", "crosshair", "default", "e-resize",
+	"ew-resize", "grab", "grabbing", "help", "move", "n-resize",
+	"ne-resize", "nesw-resize", "no-drop", "not-allowed", "ns-resize",
+	"nw-resize", "nwse-resize", "pointer", "progress", "s-resize",
+	"se-resize", "sw-resize", "text", "vertical-text", "w-resize",
+	"wait", "zoom-in", "zoom-out"
+};
+
+const char *
+tpointercssname(int idx)
+{
+	return idx >= 0 && idx < POINTER_CSS_COUNT ? pointer_css_names[idx] : NULL;
+}
+
+int
+tpointercssfromname(const char *name, int aliases)
+{
+	int i;
+
+	if (!name || !*name)
+		return -1;
+	for (i = 0; i < POINTER_CSS_COUNT; i++)
+		if (!strcmp(name, pointer_css_names[i]))
+			return i;
+	if (!aliases)
+		return -1;
+	if (!strcmp(name, "left_ptr") || !strcmp(name, "arrow"))
+		return POINTER_CSS_DEFAULT;
+	if (!strcmp(name, "xterm") || !strcmp(name, "ibeam") || !strcmp(name, "beam"))
+		return POINTER_CSS_TEXT;
+	if (!strcmp(name, "pointing_hand") || !strcmp(name, "hand2") || !strcmp(name, "hand"))
+		return POINTER_CSS_POINTER;
+	if (!strcmp(name, "question_arrow") || !strcmp(name, "whats_this"))
+		return POINTER_CSS_HELP;
+	if (!strcmp(name, "clock") || !strcmp(name, "watch"))
+		return POINTER_CSS_WAIT;
+	if (!strcmp(name, "half-busy") || !strcmp(name, "left_ptr_watch"))
+		return POINTER_CSS_PROGRESS;
+	if (!strcmp(name, "tcross"))
+		return POINTER_CSS_CROSSHAIR;
+	if (!strcmp(name, "plus") || !strcmp(name, "cross"))
+		return POINTER_CSS_CELL;
+	if (!strcmp(name, "fleur") || !strcmp(name, "pointer-move"))
+		return POINTER_CSS_MOVE;
+	if (!strcmp(name, "right_side"))
+		return POINTER_CSS_E_RESIZE;
+	if (!strcmp(name, "top_right_corner"))
+		return POINTER_CSS_NE_RESIZE;
+	if (!strcmp(name, "top_left_corner"))
+		return POINTER_CSS_NW_RESIZE;
+	if (!strcmp(name, "top_side"))
+		return POINTER_CSS_N_RESIZE;
+	if (!strcmp(name, "bottom_right_corner"))
+		return POINTER_CSS_SE_RESIZE;
+	if (!strcmp(name, "bottom_left_corner"))
+		return POINTER_CSS_SW_RESIZE;
+	if (!strcmp(name, "bottom_side"))
+		return POINTER_CSS_S_RESIZE;
+	if (!strcmp(name, "left_side"))
+		return POINTER_CSS_W_RESIZE;
+	if (!strcmp(name, "sb_h_double_arrow") || !strcmp(name, "split_h"))
+		return POINTER_CSS_EW_RESIZE;
+	if (!strcmp(name, "sb_v_double_arrow") || !strcmp(name, "split_v"))
+		return POINTER_CSS_NS_RESIZE;
+	if (!strcmp(name, "size_bdiag") || !strcmp(name, "size-bdiag"))
+		return POINTER_CSS_NESW_RESIZE;
+	if (!strcmp(name, "size_fdiag") || !strcmp(name, "size-fdiag"))
+		return POINTER_CSS_NWSE_RESIZE;
+	if (!strcmp(name, "zoom_in"))
+		return POINTER_CSS_ZOOM_IN;
+	if (!strcmp(name, "zoom_out"))
+		return POINTER_CSS_ZOOM_OUT;
+	if (!strcmp(name, "dnd-link"))
+		return POINTER_CSS_ALIAS;
+	if (!strcmp(name, "dnd-copy"))
+		return POINTER_CSS_COPY;
+	if (!strcmp(name, "forbidden") || !strcmp(name, "crossed_circle"))
+		return POINTER_CSS_NOT_ALLOWED;
+	if (!strcmp(name, "dnd-no-drop"))
+		return POINTER_CSS_NO_DROP;
+	if (!strcmp(name, "openhand") || !strcmp(name, "hand1"))
+		return POINTER_CSS_GRAB;
+	if (!strcmp(name, "closedhand") || !strcmp(name, "dnd-none"))
+		return POINTER_CSS_GRABBING;
+	return -1;
+}
+
+int
+tpointerappshape(void)
+{
+	int screen = IS_SET(MODE_ALTSCREEN) ? 1 : 0;
+
+	if (pointerstacks[screen].count)
+		return pointerstacks[screen].stack[pointerstacks[screen].count - 1];
+	return -1;
+}
+
+void
+tpointerresetstacks(void)
+{
+	memset(pointerstacks, 0, sizeof(pointerstacks));
+}
+
+static int
+pointerchangeshape(int screen, char op, const char *name)
+{
+	int s, unknown = 0;
+
+	if (!*name)
+		s = -1;
+	else if ((s = tpointercssfromname(name, 1)) < 0)
+		unknown = 1;
+	if (unknown)
+		return 0;
+	if (op == '=') {
+		if (!pointerstacks[screen].count)
+			pointerstacks[screen].count = 1;
+		pointerstacks[screen].stack[pointerstacks[screen].count - 1] = s;
+	} else if (op == '>') {
+		if (pointerstacks[screen].count >= POINTER_STACK_SIZE) {
+			memmove(pointerstacks[screen].stack,
+			        pointerstacks[screen].stack + 1,
+			        (POINTER_STACK_SIZE - 1) * sizeof(int));
+			pointerstacks[screen].count--;
+		}
+		pointerstacks[screen].stack[pointerstacks[screen].count++] = s;
+	}
+	return 1;
+}
+
+static void
+pointerosc(const char *value)
+{
+	char op = '=';
+	const char *p = value;
+	char *ans = NULL;
+	size_t n = 0, cap = 0;
+	int screen = IS_SET(MODE_ALTSCREEN) ? 1 : 0;
+	int changed = 0;
+
+	if (*p && strchr("><=?", *p))
+		op = *p++;
+	if (op == '?' ) {
+		const char *q = p;
+		while (1) {
+			const char *e = strchr(q, ',');
+			size_t len = e ? (size_t)(e - q) : strlen(q);
+			char item[128];
+			const char *out = "0";
+			if (len < sizeof item) {
+				memcpy(item, q, len);
+				item[len] = '\0';
+				if (tpointercssfromname(item, 0) >= 0) {
+					out = "1";
+				} else if (!strcmp(item, "__default__")) {
+					out = tpointercssname(xpointerfallback(0));
+				} else if (!strcmp(item, "__grabbed__")) {
+					out = tpointercssname(xpointerfallback(1));
+				} else if (!strcmp(item, "__current__")) {
+					out = tpointercssname(tpointerappshape());
+				}
+			}
+			if (!out)
+				out = "0";
+			size_t olen = strlen(out);
+			if (n + olen + 2 > cap) {
+				cap = cap ? cap : 64;
+				while (cap < n + olen + 2)
+					cap *= 2;
+				ans = xrealloc(ans, cap);
+			}
+			if (n)
+				ans[n++] = ',';
+			memcpy(ans + n, out, olen);
+			n += olen;
+			if (!e)
+				break;
+			q = e + 1;
+		}
+		ans[n] = '\0';
+		ttyreply("\033]22;", 5);
+		ttyreply(ans, n);
+		ttyreply("\033\\", 2);
+		free(ans);
+		return;
+	}
+	if (op == '<') {
+		if (pointerstacks[screen].count)
+			pointerstacks[screen].count--;
+		changed = 1;
+	} else {
+		const char *q = p;
+		while (1) {
+			const char *e = strchr(q, ',');
+			size_t len = e ? (size_t)(e - q) : strlen(q);
+			char item[128];
+			if (len < sizeof item) {
+				memcpy(item, q, len);
+				item[len] = '\0';
+				if (op == '=' || *item) {
+					if (pointerchangeshape(screen, op, item))
+						changed = 1;
+				}
+			}
+			if (!e)
+				break;
+			q = e + 1;
+		}
+	}
+	if (changed)
+		xpointerrefresh();
+}
+
 void
 treset(void)
 {
@@ -1343,6 +1563,7 @@ treset(void)
 	#endif // REFLOW_PATCH
 
 	tresetcursor();
+	tpointerresetstacks();
 	#if KITTY_KEYBOARD_PATCH
 	memset(kittykbd, 0, sizeof(kittykbd));
 	#endif // KITTY_KEYBOARD_PATCH
@@ -1389,6 +1610,7 @@ treset(void)
 	#if REFLOW_PATCH
 	tfulldirt();
 	#endif // REFLOW_PATCH
+	xpointerreset();
 }
 
 #if !REFLOW_PATCH
@@ -1422,6 +1644,7 @@ tswapscreen(void)
 	#endif // KITTY_GRAPHICS_PATCH
 	term.mode ^= MODE_ALTSCREEN;
 	tfulldirt();
+	xpointerrefresh();
 }
 #endif // REFLOW_PATCH
 
@@ -2889,6 +3112,10 @@ strhandle(void)
 				xsettitle(strescseq.args[1]);
 				#endif // CSI_22_23_PATCH
 			return;
+		case 22: /* pointer shape */
+			if (narg >= 2)
+				pointerosc(strescseq.args[1]);
+			return;
 		case 52: /* manipulate selection data */
 			if (narg > 2 && allowwindowops && strcmp(strescseq.args[2], "?") != 0) {
 				dec = base64dec(strescseq.args[2]);
@@ -3021,6 +3248,14 @@ strparse(void)
 
 	if (*p == '\0')
 		return;
+
+	/* OSC 22 names/queries must not be partially accepted at a semicolon. */
+	if (strescseq.type == ']' && p[0] == '2' && p[1] == '2' && p[2] == ';') {
+		strescseq.args[strescseq.narg++] = p;
+		strescseq.args[strescseq.narg++] = p + 3;
+		p[2] = '\0';
+		return;
+	}
 
 	/* preserve semicolons in window titles, icon names and OSC 7 sequences */
 	if (strescseq.type == ']' && (

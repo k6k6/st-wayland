@@ -1,6 +1,6 @@
 /* Kitty keyboard protocol encoder, following kitty/key_encoding.c.
- * Implements flags 1 (disambiguate), 2 (event types) and 8 (all keys as
- * escape codes); st.c owns the flag stacks. */
+ * Implements flags 1 (disambiguate), 2 (event types), 8 (all keys as
+ * escape codes) and 16 (associated text); st.c owns the flag stacks. */
 enum { KK_SHIFT = 1, KK_ALT = 2, KK_CTRL = 4, KK_SUPER = 8,
        KK_CAPS = 64, KK_NUM = 128, KK_LOCKS = KK_CAPS | KK_NUM };
 enum { KK_PRESS = 1, KK_REPEAT, KK_RELEASE };
@@ -159,21 +159,171 @@ kittymodbit(xkb_keysym_t sym)
 	return 0;
 }
 
-static void
-kittysend(uint num, char trailer, uint mods, int event, int flags)
+/* Decode one strictly valid UTF-8 code point from s[0..len); returns bytes
+ * consumed, or 0 for malformed input (including overlong, surrogate and
+ * out-of-range sequences). */
+static int
+kittyutf8decode(const uchar *s, int len, uint *cp)
 {
-	char buf[48];
-	int n, actions = (flags & 2) && event != KK_PRESS;
+	int n, i;
+	uint v;
 
-	n = snprintf(buf, sizeof buf, "\033[");
-	if (num != 1 || mods || actions)
-		n += snprintf(buf + n, sizeof buf - n, "%u", num);
-	if (mods || actions)
-		n += snprintf(buf + n, sizeof buf - n, ";%u", mods + 1);
-	if (actions)
-		n += snprintf(buf + n, sizeof buf - n, ":%d", event);
-	buf[n++] = trailer;
-	ttywrite(buf, n, 1);
+	if (len <= 0)
+		return 0;
+	if (s[0] < 0x80) {
+		*cp = s[0];
+		return 1;
+	}
+	if (s[0] >= 0xC2 && s[0] <= 0xDF) {
+		n = 2;
+		v = s[0] & 0x1F;
+	} else if (s[0] >= 0xE0 && s[0] <= 0xEF) {
+		n = 3;
+		v = s[0] & 0x0F;
+	} else if (s[0] >= 0xF0 && s[0] <= 0xF4) {
+		n = 4;
+		v = s[0] & 0x07;
+	} else {
+		return 0;
+	}
+	if (n > len)
+		return 0;
+	for (i = 1; i < n; i++) {
+		if ((s[i] & 0xC0) != 0x80)
+			return 0;
+		v = (v << 6) | (s[i] & 0x3F);
+	}
+	if ((n == 2 && v < 0x80) || (n == 3 && v < 0x800) ||
+	    (n == 4 && v < 0x10000))
+		return 0;
+	if (BETWEEN(v, 0xD800, 0xDFFF) || v > 0x10FFFF)
+		return 0;
+	*cp = v;
+	return n;
+}
+
+/* Match kitty's xkb/glfw text rules: no release text, no text with
+ * ctrl/alt/super, and no text whose first code point is an ASCII control. */
+static int
+kittyhastext(const char *text, int len, uint mods, int event)
+{
+	const uchar *s = (const uchar *)text;
+	uint cp;
+	int n;
+
+	if (!text || len <= 0 || event == KK_RELEASE ||
+	    (mods & (KK_ALT | KK_CTRL | KK_SUPER)))
+		return 0;
+	n = kittyutf8decode(s, len, &cp);
+	return n > 0 && cp >= 32 && cp != 127;
+}
+
+/* Stack-backed output buffer; grows on the heap only for unusually long
+ * associated text so normal key encoding never allocates. */
+struct KittyOut {
+	char stack[512];
+	char *buf;
+	size_t len, cap;
+};
+
+static void
+kittyoutinit(struct KittyOut *out)
+{
+	out->buf = out->stack;
+	out->len = 0;
+	out->cap = sizeof out->stack;
+}
+
+static void
+kittyoutreserve(struct KittyOut *out, size_t extra)
+{
+	size_t need = out->len + extra + 1, cap;
+
+	if (need <= out->cap)
+		return;
+	cap = out->cap;
+	while (cap < need) {
+		if (cap > SIZE_MAX / 2)
+			die("kitty keyboard buffer overflow\n");
+		cap *= 2;
+	}
+	if (out->buf == out->stack) {
+		out->buf = xmalloc(cap);
+		memcpy(out->buf, out->stack, out->len);
+	} else {
+		out->buf = xrealloc(out->buf, cap);
+	}
+	out->cap = cap;
+}
+
+static void
+kittyoutmem(struct KittyOut *out, const char *s, size_t n)
+{
+	kittyoutreserve(out, n);
+	memcpy(out->buf + out->len, s, n);
+	out->len += n;
+}
+
+static void
+kittyoutchar(struct KittyOut *out, char c)
+{
+	kittyoutreserve(out, 1);
+	out->buf[out->len++] = c;
+}
+
+static void
+kittyoutuint(struct KittyOut *out, uint v)
+{
+	char tmp[16];
+	int n = snprintf(tmp, sizeof tmp, "%u", v);
+
+	kittyoutmem(out, tmp, n);
+}
+
+static void
+kittysend(uint num, char trailer, uint mods, int event, int flags,
+		const char *text, int len)
+{
+	struct KittyOut out;
+	int actions = (flags & 2) && event != KK_PRESS;
+	int addtext = (flags & 16) && kittyhastext(text, len, mods, event);
+
+	kittyoutinit(&out);
+	kittyoutmem(&out, "\033[", 2);
+	if (num != 1 || mods || actions || addtext)
+		kittyoutuint(&out, num);
+	if (mods || actions || addtext) {
+		kittyoutchar(&out, ';');
+		if (mods || actions)
+			kittyoutuint(&out, mods + 1);
+		if (actions) {
+			kittyoutchar(&out, ':');
+			kittyoutuint(&out, event);
+		}
+	}
+	if (addtext) {
+		const uchar *s = (const uchar *)text;
+		int i = 0, first = 1;
+		uint cp;
+
+		while (i < len) {
+			int used = kittyutf8decode(s + i, len - i, &cp);
+			if (!used) {
+				i++;
+				continue;
+			}
+			kittyoutchar(&out, first ? ';' : ':');
+			kittyoutuint(&out, cp);
+			first = 0;
+			i += used;
+		}
+		if (first)
+			kittyoutchar(&out, ';');
+	}
+	kittyoutchar(&out, trailer);
+	ttywrite(out.buf, out.len, 1);
+	if (out.buf != out.stack)
+		free(out.buf);
 }
 
 static char
@@ -291,7 +441,7 @@ kittykey(xkb_keycode_t keycode, xkb_keysym_t sym, uint state,
 				ttywrite("\033", 1, 1);
 			return 1;
 		}
-		kittysend(num, trailer, mods, event, flags);
+		kittysend(num, trailer, mods, event, flags, text, len);
 		return 1;
 	}
 
@@ -314,7 +464,7 @@ kittykey(xkb_keycode_t keycode, xkb_keysym_t sym, uint state,
 		if (mods && !(flags & 9) && kittylegacy(key, shifted, mods))
 			return 1;
 	}
-	kittysend(key, 'u', mods, event, flags);
+	kittysend(key, 'u', mods, event, flags, text, len);
 	return 1;
 }
 

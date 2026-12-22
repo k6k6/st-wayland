@@ -358,6 +358,42 @@ enum pointer_shape {
 	POINTER_TEXT,
 	POINTER_LINK,
 	POINTER_HIDDEN,
+	POINTER_APP_BASE = 100,
+};
+
+/* OSC 22 CSS pointer shapes, in the order defined by kitty */
+enum pointer_css_shape {
+	POINTER_CSS_ALIAS = 0,
+	POINTER_CSS_CELL,
+	POINTER_CSS_COPY,
+	POINTER_CSS_CROSSHAIR,
+	POINTER_CSS_DEFAULT,
+	POINTER_CSS_E_RESIZE,
+	POINTER_CSS_EW_RESIZE,
+	POINTER_CSS_GRAB,
+	POINTER_CSS_GRABBING,
+	POINTER_CSS_HELP,
+	POINTER_CSS_MOVE,
+	POINTER_CSS_N_RESIZE,
+	POINTER_CSS_NE_RESIZE,
+	POINTER_CSS_NESW_RESIZE,
+	POINTER_CSS_NO_DROP,
+	POINTER_CSS_NOT_ALLOWED,
+	POINTER_CSS_NS_RESIZE,
+	POINTER_CSS_NW_RESIZE,
+	POINTER_CSS_NWSE_RESIZE,
+	POINTER_CSS_POINTER,
+	POINTER_CSS_PROGRESS,
+	POINTER_CSS_S_RESIZE,
+	POINTER_CSS_SE_RESIZE,
+	POINTER_CSS_SW_RESIZE,
+	POINTER_CSS_TEXT,
+	POINTER_CSS_VERTICAL_TEXT,
+	POINTER_CSS_W_RESIZE,
+	POINTER_CSS_WAIT,
+	POINTER_CSS_ZOOM_IN,
+	POINTER_CSS_ZOOM_OUT,
+	POINTER_CSS_COUNT,
 };
 
 typedef struct {
@@ -500,6 +536,10 @@ void toggleprinter(const Arg *);
 
 int tattrset(int);
 int tisaltscr(void);
+int tpointerappshape(void);
+void tpointerresetstacks(void);
+int tpointercssfromname(const char *, int);
+const char *tpointercssname(int);
 #if KITTY_KEYBOARD_PATCH
 int tkittykbdflags(void);
 #endif // KITTY_KEYBOARD_PATCH

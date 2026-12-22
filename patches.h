@@ -198,8 +198,9 @@
 #define FIXKEYBOARDINPUT_PATCH 1
 
 /* Kitty keyboard protocol, negotiated by applications with CSI > flags u.
- * Implements progressive enhancement flags 1 (disambiguate), 2 (event types)
- * and 8 (all keys as escape codes). Legacy encoding is used while flags are 0.
+ * Implements progressive enhancement flags 1 (disambiguate), 2 (event types),
+ * 8 (all keys as escape codes), and 16 (associated text).
+ * Legacy encoding is used while flags are 0.
  * https://sw.kovidgoyal.net/kitty/keyboard-protocol/
  */
 #define KITTY_KEYBOARD_PATCH 1
