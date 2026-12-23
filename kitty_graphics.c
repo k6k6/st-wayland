@@ -349,7 +349,9 @@ kgr_unlink_image(KittyGraphics *g, KittyImage *im)
 		im->next->prev = im->prev;
 	else
 		g->images_tail = im->prev;
-	if (g->total_bytes >= im->bytes)
+	if (im->cached)
+		g->cache_bytes -= im->bytes;
+	else if (g->total_bytes >= im->bytes)
 		g->total_bytes -= im->bytes;
 	else
 		g->total_bytes = 0;
@@ -430,6 +432,103 @@ kgr_alloc_id(KittyGraphics *g)
 	}
 }
 
+/* Keep reusable static images when only their resident pixels exceed the
+ * budget. Apps such as Snacks retain "sent" image IDs and issue a=p without
+ * retransmitting. A bounded disk ring preserves those IDs without increasing
+ * the RAM budget. Transient, referenced, indexed and animated images keep the
+ * existing eviction policy. */
+static size_t
+kgr_cache_limit(void)
+{
+	size_t limit = kitty_graphics_max_bytes;
+	return limit > (size_t)LLONG_MAX / 5 ? (size_t)LLONG_MAX : limit * 5;
+}
+
+static int
+kgr_open_cache(KittyGraphics *g)
+{
+	char path[PATH_MAX];
+	const char *cache = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+	int n;
+	if (g->cache_fd >= 0)
+		return 0;
+	if (cache && *cache)
+		n = snprintf(path, sizeof(path), "%s/st-graphics-XXXXXX", cache);
+	else if (home && *home)
+		n = snprintf(path, sizeof(path), "%s/.cache/st-graphics-XXXXXX", home);
+	else
+		return -1;
+	if (n < 0 || (size_t)n >= sizeof(path))
+		return -1;
+	g->cache_fd = mkstemp(path);
+	if (g->cache_fd < 0)
+		return -1;
+	/* No pathname survives, including on a crash; never inherit the fd. */
+	if (unlink(path) < 0 || fcntl(g->cache_fd, F_SETFD, FD_CLOEXEC) < 0) {
+		close(g->cache_fd);
+		g->cache_fd = -1;
+		return -1;
+	}
+	return 0;
+}
+
+static int
+kgr_cache_io(KittyGraphics *g, KittyImage *im, unsigned char *pixels, int writing)
+{
+	size_t done = 0;
+	while (done < im->bytes) {
+		ssize_t n = writing
+			? pwrite(g->cache_fd, pixels + done, im->bytes - done, im->cache_offset + done)
+			: pread(g->cache_fd, pixels + done, im->bytes - done, im->cache_offset + done);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return -1;
+		done += (size_t)n;
+	}
+	return 0;
+}
+
+static int
+kgr_cache_image(KittyGraphics *g, KittyImage *im)
+{
+	size_t limit = kgr_cache_limit(), offset;
+	if (im->transient || im->refcount || im->indexed_bpp || im->frame_count ||
+	    !im->pixels || im->bytes > limit || kgr_open_cache(g) < 0)
+		return -1;
+	if (!im->cache_valid) {
+		if (g->cache_write_offset > limit - im->bytes)
+			g->cache_write_offset = 0;
+		offset = g->cache_write_offset;
+		/* Invalidate overlapping copies before writing, including on failure.
+		 * Resident images keep their pixels, IDs and placements; only cold
+		 * images whose sole copy is overwritten must be removed. */
+		for (KittyImage *old = g->images, *next; old; old = next) {
+			next = old->next;
+			if (old->cache_valid && (size_t)old->cache_offset < offset + im->bytes &&
+			    offset < (size_t)old->cache_offset + old->bytes) {
+				if (old->cached)
+					kgr_unlink_image(g, old);
+				else
+					old->cache_valid = 0;
+			}
+		}
+		im->cache_offset = (off_t)offset;
+		if (kgr_cache_io(g, im, im->pixels, 1) < 0)
+			return -1;
+		g->cache_write_offset = offset + im->bytes;
+		im->cache_valid = 1;
+	}
+	/* An unchanged restored image already has a disk copy: release only
+	 * the resident pixels, without another write or ring allocation. */
+	g->cache_bytes += im->bytes;
+	g->total_bytes -= im->bytes;
+	im->cached = 1;
+	free(im->pixels);
+	im->pixels = NULL;
+	return 0;
+}
+
 static void
 kgr_enforce_budget(KittyGraphics *g, KittyImage *protect, size_t limit)
 {
@@ -437,7 +536,7 @@ kgr_enforce_budget(KittyGraphics *g, KittyImage *protect, size_t limit)
 		KittyImage *victim = NULL, *im;
 		/* Priority 1: unreferenced transient image (oldest last_used) */
 		for (im = g->images; im; im = im->next) {
-			if (im == protect || im->refcount > 0 || !im->transient)
+			if (im == protect || im->cached || im->refcount > 0 || !im->transient)
 				continue;
 			if (!victim || im->last_used < victim->last_used)
 				victim = im;
@@ -445,7 +544,7 @@ kgr_enforce_budget(KittyGraphics *g, KittyImage *protect, size_t limit)
 		/* Priority 2: any unreferenced image */
 		if (!victim) {
 			for (im = g->images; im; im = im->next) {
-				if (im == protect || im->refcount > 0)
+				if (im == protect || im->cached || im->refcount > 0)
 					continue;
 				if (!victim || im->last_used < victim->last_used)
 					victim = im;
@@ -454,7 +553,7 @@ kgr_enforce_budget(KittyGraphics *g, KittyImage *protect, size_t limit)
 		/* Priority 3: oldest image overall */
 		if (!victim) {
 			for (im = g->images; im; im = im->next) {
-				if (im == protect)
+				if (im == protect || im->cached)
 					continue;
 				if (!victim || im->last_used < victim->last_used)
 					victim = im;
@@ -462,8 +561,31 @@ kgr_enforce_budget(KittyGraphics *g, KittyImage *protect, size_t limit)
 		}
 		if (!victim)
 			break;
-		kgr_unlink_image(g, victim);
+		if (kgr_cache_image(g, victim) < 0)
+			kgr_unlink_image(g, victim);
 	}
+}
+
+static const char *
+kgr_restore_image(KittyGraphics *g, KittyImage *im)
+{
+	unsigned char *pixels;
+	if (!im->cached)
+		return NULL;
+	pixels = malloc(im->bytes);
+	if (!pixels)
+		return "ENOMEM:could not restore cached image";
+	if (kgr_cache_io(g, im, pixels, 0) < 0) {
+		free(pixels);
+		return "EIO:could not read cached image";
+	}
+	im->pixels = pixels;
+	im->cached = 0;
+	/* Keep the disk copy valid for the next resident eviction. */
+	g->cache_bytes -= im->bytes;
+	g->total_bytes += im->bytes;
+	kgr_enforce_budget(g, im, kitty_graphics_max_bytes);
+	return NULL;
 }
 
 KittyGraphics *
@@ -472,6 +594,7 @@ kgr_create(void)
 	KittyGraphics *g = calloc(1, sizeof(*g));
 	if (!g)
 		die("out of memory\n");
+	g->cache_fd = -1;
 	g->next_id = 1;
 	g->next_seq = 1;
 	g->clock = 1;
@@ -490,6 +613,11 @@ kgr_clear(KittyGraphics *g)
 		kgr_unlink_image(g, g->images);
 	g->total_bytes = 0;
 	g->scaled_bytes = 0;
+	if (g->cache_fd >= 0)
+		close(g->cache_fd);
+	g->cache_fd = -1;
+	g->cache_bytes = 0;
+	g->cache_write_offset = 0;
 }
 
 void
@@ -2093,13 +2221,17 @@ kgr_rgba_u32_to_premul(uint32_t rgba)
 }
 
 static int
-kgr_ensure_frames(KittyImage *im)
+kgr_ensure_frames(KittyGraphics *g, KittyImage *im)
 {
+	if (kgr_restore_image(g, im))
+		return -1;
 	if (im->frame_count > 0 && im->frames)
 		return 0;
 	im->frames = calloc(1, sizeof(*im->frames));
 	if (!im->frames)
 		return -1;
+	/* Animation may mutate pixels; the static backing copy is no longer reusable. */
+	im->cache_valid = 0;
 	im->frames[0].pixels = im->pixels;
 	im->frames[0].opaque = im->opaque;
 	im->frames[0].gap = 0; /* root frame defaults to zero gap */
@@ -2171,6 +2303,10 @@ kgr_create_placement(KittyGraphics *g, KittyImage *im, const KgrCmd *cmd)
 	int sx, sy, sw, sh;
 	int eff_cols, eff_rows, dst_w, dst_h, pad_x, pad_y;
 	int scr = tisaltscr() ? 0 : term.scr;
+
+	const char *restore_error = kgr_restore_image(g, im);
+	if (restore_error)
+		return restore_error;
 
 	if (cmd->is_virtual && cmd->parent_id > 0)
 		return "EINVAL:virtual placement cannot be relative";
@@ -2352,7 +2488,7 @@ kgr_handle_anim_frame(KittyGraphics *g, const KgrCmd *cmd,
 		kgr_reply_cmd(cmd, im->id, "EINVAL:frame dimensions exceed image");
 		return;
 	}
-	if (kgr_ensure_frames(im) < 0) {
+	if (kgr_ensure_frames(g, im) < 0) {
 		free(fpixels);
 		kgr_reply_cmd(cmd, im->id, "ENOMEM:out of memory");
 		return;
@@ -2459,7 +2595,7 @@ kgr_handle_anim_control(KittyGraphics *g, const KgrCmd *cmd)
 		kgr_reply_cmd(cmd, cmd->id, "ENOENT:image not found");
 		return;
 	}
-	if (kgr_ensure_frames(im) < 0)
+	if (kgr_ensure_frames(g, im) < 0)
 		return;
 
 	if (cmd->rows >= 1 && cmd->rows <= im->frame_count && cmd->z != 0) {
@@ -2514,7 +2650,7 @@ kgr_handle_anim_compose(KittyGraphics *g, const KgrCmd *cmd)
 		kgr_reply_cmd(cmd, im->id, "EINVAL:composition not supported for indexed color images");
 		return;
 	}
-	if (kgr_ensure_frames(im) < 0) {
+	if (kgr_ensure_frames(g, im) < 0) {
 		kgr_reply_cmd(cmd, im->id, "ENOMEM:out of memory");
 		return;
 	}

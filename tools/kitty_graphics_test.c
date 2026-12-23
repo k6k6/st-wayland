@@ -5,6 +5,8 @@
 #undef main
 
 #include <assert.h>
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <png.h>
 #include <stdio.h>
@@ -76,6 +78,135 @@ static uint32_t getpx(pixman_image_t *im, int x, int y)
 {
 	return *(uint32_t *)((unsigned char *)pixman_image_get_data(im) +
 		y * pixman_image_get_stride(im) + x * 4);
+}
+
+static KittyImage *test_find_image(KittyGraphics *g, uint32_t id)
+{
+	for (KittyImage *im = g->images; im; im = im->next) {
+		if (im->id == id)
+			return im;
+	}
+	return NULL;
+}
+
+static size_t test_cold_bytes(KittyGraphics *g)
+{
+	size_t total = 0;
+	for (KittyImage *im = g->images; im; im = im->next) {
+		if (im->cached)
+			total += im->bytes;
+	}
+	return total;
+}
+
+static size_t test_resident_bytes(KittyGraphics *g)
+{
+	size_t total = 0;
+	for (KittyImage *im = g->images; im; im = im->next) {
+		if (!im->cached)
+			total += im->bytes;
+	}
+	return total;
+}
+
+static int test_open_fd_count(void)
+{
+	DIR *d = opendir("/proc/self/fd");
+	assert(d != NULL);
+	int n = 0;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (strcmp(de->d_name, ".") && strcmp(de->d_name, ".."))
+			n++;
+	}
+	closedir(d);
+	return n;
+}
+
+static unsigned char *test_capture_fb(size_t *out_len)
+{
+	size_t n = (size_t)pixman_image_get_stride(xw.pix) * (size_t)win.h;
+	unsigned char *buf = xmalloc(n);
+	memcpy(buf, pixman_image_get_data(xw.pix), n);
+	if (out_len)
+		*out_len = n;
+	return buf;
+}
+
+static void test_render_kgr_layers(void)
+{
+	uint32_t *d = pixman_image_get_data(xw.pix);
+	for (int i = 0; i < win.w * win.h; i++)
+		d[i] = 0xff102030u;
+	xdrawkittyimages(KGR_LAYER_BELOW_BG);
+	xdrawkittyimages(KGR_LAYER_BELOW_TEXT);
+	xdrawkittyimages(KGR_LAYER_ABOVE_TEXT);
+}
+
+static long long test_proc_io_wchar(void)
+{
+	FILE *f = fopen("/proc/self/io", "r");
+	assert(f != NULL);
+	char line[128];
+	long long value = -1;
+	while (fgets(line, sizeof line, f)) {
+		if (sscanf(line, "wchar: %lld", &value) == 1)
+			break;
+	}
+	assert(fclose(f) == 0);
+	assert(value >= 0);
+	return value;
+}
+
+typedef struct {
+	off_t size;
+	struct timespec mtime, ctime;
+} TestCacheStat;
+
+static void test_cache_stat_snapshot(int fd, TestCacheStat *out)
+{
+	struct stat st;
+	assert(fd >= 0);
+	assert(fstat(fd, &st) == 0);
+	out->size = st.st_size;
+	out->mtime = st.st_mtim;
+	out->ctime = st.st_ctim;
+}
+
+static void test_cache_stat_same(const TestCacheStat *a, const TestCacheStat *b)
+{
+	assert(a->size == b->size);
+	assert(a->mtime.tv_sec == b->mtime.tv_sec && a->mtime.tv_nsec == b->mtime.tv_nsec);
+	assert(a->ctime.tv_sec == b->ctime.tv_sec && a->ctime.tv_nsec == b->ctime.tv_nsec);
+}
+
+static void test_send_4x4_rgb(uint32_t id, unsigned char base)
+{
+	unsigned char rgb[4 * 4 * 3];
+	for (int i = 0; i < 16; i++) {
+		rgb[i * 3 + 0] = (unsigned char)(base + i * 5);
+		rgb[i * 3 + 1] = (unsigned char)(base + i * 9);
+		rgb[i * 3 + 2] = (unsigned char)(base + i * 13);
+	}
+	char hdr[96];
+	int n = snprintf(hdr, sizeof hdr, "a=t,i=%u,f=24,s=4,v=4,q=2", id);
+	assert(n > 0 && (size_t)n < sizeof hdr);
+	send_apc_payload(hdr, rgb, sizeof rgb);
+}
+
+static void test_save_pixels(const KittyImage *im, uint32_t out[16])
+{
+	assert(im && im->pixels != NULL);
+	memcpy(out, im->pixels, 16 * sizeof(uint32_t));
+}
+
+static int test_has_placement_for(const KittyGraphics *g, const KittyImage *im, uint32_t pid)
+{
+	for (const KittyPlacement *p = g->placements; p; p = p->next) {
+		if (p->img == im && p->id == pid)
+			return 1;
+	}
+	return 0;
 }
 
 static void setup_term(int col, int row, int cw, int ch)
@@ -523,6 +654,513 @@ static void test_ids_lru_and_transient(void)
 	send_apc_payload("a=t,i=50,f=24,s=4,v=4,q=2", rgb, sizeof rgb);
 	assert(term.kgr->placements == NULL);
 	assert(term.kgr->images && term.kgr->images->id == 50);
+}
+
+static void test_cold_cache_reuse_render(void)
+{
+	size_t saved_max = kitty_graphics_max_bytes;
+	kitty_graphics_max_bytes = 4u * 4u * 4u; /* one resident 4x4 image */
+	setup_term(4, 2, 4, 4);
+	setup_fb();
+
+	unsigned char rgb[4 * 4 * 3];
+	for (int i = 0; i < 16; i++) {
+		rgb[i * 3 + 0] = (unsigned char)(i * 15 + 1);
+		rgb[i * 3 + 1] = (unsigned char)(i * 29 + 3);
+		rgb[i * 3 + 2] = (unsigned char)(i * 43 + 7);
+	}
+	send_apc_payload("a=T,i=1,p=1,U=1,f=24,s=4,v=4,c=2,r=2,C=1,q=2", rgb, sizeof rgb);
+	assert(test_find_image(term.kgr, 1) != NULL);
+
+	for (int r = 0; r < 2; r++) {
+		for (int c = 0; c < 2; c++) {
+			term.line[r][c] = (Glyph){
+				.u = KPH_PACK(r + 1, c + 1, 0, 2),
+				.mode = ATTR_SET | ATTR_KITTY_PLACEHOLDER,
+				.fg = 1,
+				.bg = defaultbg,
+				.ul = (UC_INDEX << 28) | 1u,
+			};
+		}
+	}
+	test_render_kgr_layers();
+	size_t before_len = 0;
+	unsigned char *before = test_capture_fb(&before_len);
+
+	/* Lowercase d=i removes placement only; the image stays resident. */
+	send_apc_payload("a=d,d=i,i=1", NULL, 0);
+	assert(term.kgr->placements == NULL);
+	KittyImage *old = test_find_image(term.kgr, 1);
+	assert(old && !old->cached && old->pixels != NULL);
+
+	/* Upload beyond the resident budget: unreferenced static image becomes cold. */
+	send_apc_payload("a=t,i=2,f=24,s=4,v=4,q=2", rgb, sizeof rgb);
+	old = test_find_image(term.kgr, 1);
+	assert(old && old->cached && old->pixels == NULL);
+	assert(old->bytes == (size_t)4 * 4 * 4u);
+	assert(old->cache_offset >= 0);
+	assert(term.kgr->cache_fd >= 0);
+	assert(term.kgr->cache_bytes >= old->bytes);
+	assert(term.kgr->total_bytes <= kitty_graphics_max_bytes);
+	assert(test_resident_bytes(term.kgr) == term.kgr->total_bytes);
+
+	/* Lowercase d=i does not free a cold image. */
+	send_apc_payload("a=d,d=i,i=1", NULL, 0);
+	old = test_find_image(term.kgr, 1);
+	assert(old && old->cached && old->pixels == NULL);
+	assert(term.kgr->cache_bytes >= old->bytes);
+
+	/* Returning a virtual placement restores cold pixels before replying OK. */
+	reset_replies();
+	send_apc_payload("a=p,i=1,p=1,U=1,c=2,r=2,C=1", NULL, 0);
+	assert(strcmp(reply_buf, "\033_Gi=1,p=1;OK\033\\") == 0);
+	old = test_find_image(term.kgr, 1);
+	assert(old && !old->cached && old->pixels != NULL);
+	assert(old->refcount == 1);
+	assert(term.kgr->total_bytes <= kitty_graphics_max_bytes);
+	assert(test_resident_bytes(term.kgr) == term.kgr->total_bytes);
+
+	test_render_kgr_layers();
+	size_t after_len = 0;
+	unsigned char *after = test_capture_fb(&after_len);
+	assert(before_len == after_len);
+	assert(memcmp(before, after, before_len) == 0);
+	free(before);
+	free(after);
+
+	kitty_graphics_max_bytes = saved_max;
+	kgr_clear(term.kgr);
+	teardown_fb();
+}
+
+static void test_cold_cache_accounting_and_clear(void)
+{
+	size_t saved_max = kitty_graphics_max_bytes;
+	kitty_graphics_max_bytes = 4u * 4u * 4u;
+	setup_term(4, 2, 4, 4);
+
+	unsigned char rgb[4 * 4 * 3];
+	memset(rgb, 0x5a, sizeof rgb);
+	send_apc_payload("a=t,i=10,f=24,s=4,v=4,q=2", rgb, sizeof rgb);
+	send_apc_payload("a=t,i=11,f=24,s=4,v=4,q=2", rgb, sizeof rgb);
+	KittyImage *im10 = test_find_image(term.kgr, 10);
+	assert(im10 && im10->cached && im10->pixels == NULL);
+	assert(term.kgr->cache_bytes == im10->bytes);
+	assert(term.kgr->total_bytes == (size_t)4 * 4 * 4u);
+
+	/* Explicit uppercase deletion of a cold image accounts only cold bytes. */
+	send_apc_payload("a=d,d=I,i=10", NULL, 0);
+	assert(test_find_image(term.kgr, 10) == NULL);
+	assert(term.kgr->cache_bytes == 0);
+	assert(term.kgr->total_bytes == (size_t)4 * 4 * 4u);
+	assert(test_find_image(term.kgr, 11) != NULL);
+
+	/* Same-ID replacement of a cold image removes old cold accounting. */
+	send_apc_payload("a=t,i=12,f=24,s=4,v=4,q=2", rgb, sizeof rgb);
+	KittyImage *im11 = test_find_image(term.kgr, 11);
+	assert(im11 && im11->cached && im11->pixels == NULL);
+	assert(term.kgr->cache_bytes == im11->bytes);
+	assert(term.kgr->total_bytes == (size_t)4 * 4 * 4u);
+
+	send_apc_payload("a=t,i=11,f=24,s=4,v=4,q=2", rgb, sizeof rgb);
+	KittyImage *new11 = test_find_image(term.kgr, 11);
+	KittyImage *im12 = test_find_image(term.kgr, 12);
+	assert(new11 && !new11->cached && new11->pixels != NULL);
+	assert(im12 && im12->cached && im12->pixels == NULL);
+	assert(term.kgr->cache_bytes == im12->bytes);
+	assert(test_cold_bytes(term.kgr) == term.kgr->cache_bytes);
+	assert(term.kgr->total_bytes <= kitty_graphics_max_bytes);
+	assert(test_resident_bytes(term.kgr) == term.kgr->total_bytes);
+
+	/* kgr_clear closes the anonymous cache fd and resets cache fields. */
+	assert(term.kgr->cache_fd >= 0);
+	int cache_fd = term.kgr->cache_fd;
+	int fds_before = test_open_fd_count();
+	kgr_clear(term.kgr);
+	assert(fcntl(cache_fd, F_GETFD) == -1 && errno == EBADF);
+	assert(test_open_fd_count() == fds_before - 1);
+	assert(term.kgr->cache_fd == -1);
+	assert(term.kgr->cache_bytes == 0);
+	assert(term.kgr->cache_write_offset == 0);
+	assert(term.kgr->total_bytes == 0);
+	assert(term.kgr->images == NULL && term.kgr->placements == NULL);
+
+	kitty_graphics_max_bytes = saved_max;
+}
+
+static void test_cold_cache_ring_wrap(void)
+{
+	size_t saved_max = kitty_graphics_max_bytes;
+	kitty_graphics_max_bytes = 4u * 4u * 4u; /* cold ring capacity = 5 images */
+	setup_term(4, 2, 4, 4);
+
+	unsigned char rgb[4 * 4 * 3];
+	memset(rgb, 0x33, sizeof rgb);
+	for (uint32_t id = 100; id <= 106; id++) {
+		char hdr[128];
+		snprintf(hdr, sizeof hdr, "a=t,i=%u,f=24,s=4,v=4,q=2", id);
+		send_apc_payload(hdr, rgb, sizeof rgb);
+		assert(term.kgr->total_bytes <= kitty_graphics_max_bytes);
+		assert(test_resident_bytes(term.kgr) == term.kgr->total_bytes);
+		assert(test_cold_bytes(term.kgr) == term.kgr->cache_bytes);
+	}
+
+	size_t cap = kitty_graphics_max_bytes * 5u;
+	assert(term.kgr->cache_fd >= 0);
+	assert(term.kgr->cache_bytes <= cap);
+	struct stat st;
+	assert(fstat(term.kgr->cache_fd, &st) == 0);
+	assert(st.st_size >= 0 && (uint64_t)st.st_size <= (uint64_t)cap);
+
+	/* Ring wrapped on the sixth cold write: id=100 was overwritten. */
+	assert(test_find_image(term.kgr, 100) == NULL);
+	for (uint32_t id = 101; id <= 105; id++) {
+		KittyImage *im = test_find_image(term.kgr, id);
+		assert(im && im->cached && im->pixels == NULL);
+	}
+	KittyImage *last = test_find_image(term.kgr, 106);
+	assert(last && !last->cached && last->pixels != NULL);
+	assert(term.kgr->cache_bytes == cap);
+
+	reset_replies();
+	send_apc_payload("a=p,i=100", NULL, 0);
+	assert(strstr(reply_buf, "ENOENT") != NULL);
+
+	kitty_graphics_max_bytes = saved_max;
+	kgr_clear(term.kgr);
+}
+
+static void test_cold_cache_animation_and_unsupported(void)
+{
+	size_t saved_max = kitty_graphics_max_bytes;
+	kitty_graphics_max_bytes = 4u * 4u * 4u;
+	setup_term(4, 2, 4, 4);
+
+	unsigned char red[4 * 4 * 3];
+	for (int i = 0; i < 16; i++) {
+		red[i * 3 + 0] = 255;
+		red[i * 3 + 1] = 0;
+		red[i * 3 + 2] = 0;
+	}
+	send_apc_payload("a=t,i=20,f=24,s=4,v=4,q=2", red, sizeof red);
+	send_apc_payload("a=t,i=21,f=24,s=4,v=4,q=2", red, sizeof red);
+	KittyImage *im20 = test_find_image(term.kgr, 20);
+	assert(im20 && im20->cached && im20->pixels == NULL);
+
+	/* Converting cold static to animation restores base pixels first. */
+	unsigned char green[3] = { 0, 255, 0 };
+	reset_replies();
+	send_apc_payload("a=f,i=20,f=24,s=1,v=1,x=0,y=0,z=50", green, sizeof green);
+	assert(strstr(reply_buf, "i=20,r=2;OK") != NULL);
+	im20 = test_find_image(term.kgr, 20);
+	assert(im20 && !im20->cached && im20->pixels != NULL);
+	assert(im20->frame_count == 2 && im20->frames != NULL);
+	assert(im20->frames[0].pixels != NULL && im20->frames[1].pixels != NULL);
+	assert(((uint32_t *)im20->frames[0].pixels)[0] == 0xffff0000u);
+	assert(((uint32_t *)im20->frames[1].pixels)[0] == 0xff00ff00u);
+	assert(test_cold_bytes(term.kgr) == term.kgr->cache_bytes);
+	assert(test_resident_bytes(term.kgr) == term.kgr->total_bytes);
+
+	/* Transient images keep existing eviction priority and are not cached. */
+	kgr_clear(term.kgr);
+	kitty_graphics_max_bytes = 2u * 4u * 4u * 4u;
+	send_apc_payload("a=t,i=30,f=24,s=4,v=4,q=2", red, sizeof red);
+	send_apc_payload("a=t,i=31,N=1,f=24,s=4,v=4,q=2", red, sizeof red);
+	send_apc_payload("a=t,i=32,f=24,s=4,v=4,q=2", red, sizeof red);
+	assert(test_find_image(term.kgr, 31) == NULL);
+	assert(test_find_image(term.kgr, 30) != NULL && test_find_image(term.kgr, 32) != NULL);
+	assert(term.kgr->cache_bytes == 0);
+	assert(term.kgr->total_bytes == kitty_graphics_max_bytes);
+
+	/* Indexed images are not cold-cached and keep existing eviction. */
+	kgr_clear(term.kgr);
+	kitty_graphics_max_bytes = 4u * 4u * 4u;
+	unsigned char idx8[16];
+	memset(idx8, 1, sizeof idx8);
+	send_apc_payload("a=t,i=40,f=8,s=4,v=4,q=2", idx8, sizeof idx8);
+	send_apc_payload("a=t,i=41,f=24,s=4,v=4,q=2", red, sizeof red);
+	assert(test_find_image(term.kgr, 40) == NULL);
+	assert(test_find_image(term.kgr, 41) != NULL);
+	assert(term.kgr->cache_bytes == 0);
+
+	/* Multiframe images are not cold-cached and keep existing eviction. */
+	kgr_clear(term.kgr);
+	kitty_graphics_max_bytes = 2u * 4u * 4u * 4u;
+	send_apc_payload("a=t,i=50,f=24,s=4,v=4,q=2", red, sizeof red);
+	send_apc_payload("a=f,i=50,f=24,s=1,v=1,z=50,q=2", green, sizeof green);
+	assert(test_find_image(term.kgr, 50) != NULL && test_find_image(term.kgr, 50)->frame_count == 2);
+	send_apc_payload("a=t,i=51,f=24,s=4,v=4,q=2", red, sizeof red);
+	assert(test_find_image(term.kgr, 50) == NULL);
+	assert(test_find_image(term.kgr, 51) != NULL);
+	assert(term.kgr->cache_bytes == 0);
+
+	kitty_graphics_max_bytes = saved_max;
+	kgr_clear(term.kgr);
+}
+
+static void test_cold_cache_valid_restore_evict_reuse(void)
+{
+	size_t saved_max = kitty_graphics_max_bytes;
+	kitty_graphics_max_bytes = 4u * 4u * 4u * 2u; /* two resident slots, 10-slot ring */
+	setup_term(4, 2, 4, 4);
+
+	test_send_4x4_rgb(200, 10);
+	KittyImage *im200 = test_find_image(term.kgr, 200);
+	assert(im200 && !im200->cached && im200->pixels != NULL);
+	uint32_t expect200[16];
+	test_save_pixels(im200, expect200);
+	test_send_4x4_rgb(201, 40);
+	test_send_4x4_rgb(202, 70);
+
+	im200 = test_find_image(term.kgr, 200);
+	assert(im200 && im200->cached && im200->pixels == NULL);
+	assert(im200->cache_valid);
+	off_t first_offset = im200->cache_offset;
+	assert(first_offset == 0);
+	assert(term.kgr->cache_write_offset == 4u * 4u * 4u);
+	assert(term.kgr->cache_bytes == 4u * 4u * 4u);
+	assert(test_cold_bytes(term.kgr) == term.kgr->cache_bytes);
+	assert(test_resident_bytes(term.kgr) == term.kgr->total_bytes);
+
+	/* Restoring a cold image keeps its disk copy valid for the next eviction. */
+	reset_replies();
+	send_apc_payload("a=p,i=200,p=1,U=1,c=2,r=2,C=1", NULL, 0);
+	assert(strcmp(reply_buf, "\033_Gi=200,p=1;OK\033\\") == 0);
+	im200 = test_find_image(term.kgr, 200);
+	assert(im200 && !im200->cached && im200->pixels != NULL);
+	assert(im200->cache_valid);
+	assert(im200->cache_offset == first_offset);
+	assert(im200->refcount == 1);
+	assert(memcmp(im200->pixels, expect200, sizeof expect200) == 0);
+	assert(test_has_placement_for(term.kgr, im200, 1));
+	assert(term.kgr->cache_write_offset == 2u * 4u * 4u * 4u);
+	assert(term.kgr->cache_bytes == 4u * 4u * 4u);
+
+	for (int cycle = 0; cycle < 2; cycle++) {
+		uint32_t keep_id = cycle == 0 ? 203u : 205u;
+		uint32_t evict_id = cycle == 0 ? 204u : 206u;
+		uint32_t remove_id = cycle == 0 ? 202u : 204u;
+		unsigned char base = cycle == 0 ? 100 : 160;
+
+		/* Drop the placement and the other resident so only 200 is resident. */
+		send_apc_payload("a=d,d=i,i=200", NULL, 0);
+		assert(term.kgr->placements == NULL);
+		im200 = test_find_image(term.kgr, 200);
+		assert(im200 && !im200->cached && im200->pixels != NULL);
+		assert(im200->refcount == 0 && im200->cache_valid);
+		char del[64];
+		snprintf(del, sizeof del, "a=d,d=I,i=%u", remove_id);
+		send_apc_payload(del, NULL, 0);
+		assert(test_find_image(term.kgr, remove_id) == NULL);
+		assert(term.kgr->total_bytes == 4u * 4u * 4u);
+
+		off_t cursor = term.kgr->cache_write_offset;
+		size_t cold_bytes = term.kgr->cache_bytes;
+		test_send_4x4_rgb(keep_id, base);
+		assert(term.kgr->cache_write_offset == cursor);
+		assert(term.kgr->cache_bytes == cold_bytes);
+
+		TestCacheStat snap;
+		test_cache_stat_snapshot(term.kgr->cache_fd, &snap);
+		long long wchar_before = test_proc_io_wchar();
+		test_send_4x4_rgb(evict_id, (unsigned char)(base + 30));
+		long long wchar_after = test_proc_io_wchar();
+		assert(wchar_after == wchar_before);
+		TestCacheStat after_snap;
+		test_cache_stat_snapshot(term.kgr->cache_fd, &after_snap);
+		test_cache_stat_same(&snap, &after_snap);
+
+		im200 = test_find_image(term.kgr, 200);
+		assert(im200 && im200->cached && im200->pixels == NULL);
+		assert(im200->cache_valid);
+		assert(im200->cache_offset == first_offset);
+		assert(term.kgr->cache_write_offset == cursor);
+		assert(term.kgr->cache_bytes == cold_bytes + 4u * 4u * 4u);
+		assert(term.kgr->total_bytes == 2u * 4u * 4u * 4u);
+		assert(test_cold_bytes(term.kgr) == term.kgr->cache_bytes);
+		assert(test_resident_bytes(term.kgr) == term.kgr->total_bytes);
+
+		reset_replies();
+		send_apc_payload("a=p,i=200,p=1,U=1,c=2,r=2,C=1", NULL, 0);
+		assert(strcmp(reply_buf, "\033_Gi=200,p=1;OK\033\\") == 0);
+		im200 = test_find_image(term.kgr, 200);
+		assert(im200 && !im200->cached && im200->pixels != NULL);
+		assert(im200->cache_valid);
+		assert(im200->cache_offset == first_offset);
+		assert(im200->refcount == 1);
+		assert(memcmp(im200->pixels, expect200, sizeof expect200) == 0);
+		assert(test_has_placement_for(term.kgr, im200, 1));
+	}
+
+	kitty_graphics_max_bytes = saved_max;
+	kgr_clear(term.kgr);
+}
+
+static void test_cold_cache_valid_ring_overwrite(void)
+{
+	size_t saved_max = kitty_graphics_max_bytes;
+	kitty_graphics_max_bytes = 4u * 4u * 4u * 2u; /* two resident slots, 10-slot ring */
+	setup_term(4, 2, 4, 4);
+
+	test_send_4x4_rgb(300, 20);
+	KittyImage *im300 = test_find_image(term.kgr, 300);
+	assert(im300 && !im300->cached && im300->pixels != NULL);
+	uint32_t expect300[16];
+	test_save_pixels(im300, expect300);
+	test_send_4x4_rgb(301, 60);
+	test_send_4x4_rgb(302, 90);
+
+	im300 = test_find_image(term.kgr, 300);
+	assert(im300 && im300->cached && im300->cache_valid);
+	assert(im300->cache_offset == 0);
+	assert(term.kgr->cache_write_offset == 4u * 4u * 4u);
+
+	reset_replies();
+	send_apc_payload("a=p,i=300,p=1,U=1,c=2,r=2,C=1", NULL, 0);
+	assert(strcmp(reply_buf, "\033_Gi=300,p=1;OK\033\\") == 0);
+	im300 = test_find_image(term.kgr, 300);
+	assert(im300 && !im300->cached && im300->pixels != NULL);
+	assert(im300->cache_valid && im300->cache_offset == 0 && im300->refcount == 1);
+	assert(test_has_placement_for(term.kgr, im300, 1));
+	assert(term.kgr->cache_write_offset == 2u * 4u * 4u * 4u);
+
+	/* Fill the ring while the referenced image 300 stays resident. */
+	for (uint32_t id = 303; id <= 310; id++)
+		test_send_4x4_rgb(id, (unsigned char)(id - 280));
+	assert(term.kgr->cache_write_offset == kitty_graphics_max_bytes * 5u);
+	assert(test_cold_bytes(term.kgr) == term.kgr->cache_bytes);
+	assert(test_resident_bytes(term.kgr) == term.kgr->total_bytes);
+
+	/* Wrapping over 300's backing slot invalidates only cache_valid. */
+	test_send_4x4_rgb(311, 120);
+	im300 = test_find_image(term.kgr, 300);
+	assert(im300 && !im300->cached && im300->pixels != NULL);
+	assert(im300->refcount == 1 && !im300->cache_valid);
+	assert(memcmp(im300->pixels, expect300, sizeof expect300) == 0);
+	assert(test_has_placement_for(term.kgr, im300, 1));
+	assert(term.kgr->cache_write_offset == 4u * 4u * 4u);
+	assert(term.kgr->cache_bytes == kitty_graphics_max_bytes * 5u);
+	assert(term.kgr->total_bytes == kitty_graphics_max_bytes);
+	KittyImage *im310 = test_find_image(term.kgr, 310);
+	assert(im310 && im310->cached && im310->cache_valid && im310->cache_offset == 0);
+
+	/* Re-eviction must write fresh pixels, evicting the cold overlap first. */
+	send_apc_payload("a=d,d=i,i=300", NULL, 0);
+	assert(term.kgr->placements == NULL);
+	im300 = test_find_image(term.kgr, 300);
+	assert(im300 && !im300->cached && im300->refcount == 0 && !im300->cache_valid);
+	long long wchar_before = test_proc_io_wchar();
+	test_send_4x4_rgb(312, 150);
+	long long wchar_after = test_proc_io_wchar();
+	assert(wchar_after - wchar_before == (long long)(4u * 4u * 4u));
+	im300 = test_find_image(term.kgr, 300);
+	assert(im300 && im300->cached && im300->pixels == NULL);
+	assert(im300->cache_valid && im300->cache_offset == 4u * 4u * 4u);
+	assert(test_find_image(term.kgr, 301) == NULL);
+	assert(term.kgr->cache_write_offset == 2u * 4u * 4u * 4u);
+	assert(term.kgr->cache_bytes == kitty_graphics_max_bytes * 5u);
+	assert(term.kgr->total_bytes == kitty_graphics_max_bytes);
+
+	reset_replies();
+	send_apc_payload("a=p,i=300,p=1,U=1,c=2,r=2,C=1", NULL, 0);
+	assert(strcmp(reply_buf, "\033_Gi=300,p=1;OK\033\\") == 0);
+	im300 = test_find_image(term.kgr, 300);
+	assert(im300 && !im300->cached && im300->pixels != NULL);
+	assert(im300->cache_valid && im300->cache_offset == 4u * 4u * 4u);
+	assert(im300->refcount == 1);
+	assert(memcmp(im300->pixels, expect300, sizeof expect300) == 0);
+	assert(test_has_placement_for(term.kgr, im300, 1));
+	assert(test_cold_bytes(term.kgr) == term.kgr->cache_bytes);
+	assert(test_resident_bytes(term.kgr) == term.kgr->total_bytes);
+
+	kgr_clear(term.kgr);
+	assert(term.kgr->cache_fd == -1);
+	assert(term.kgr->cache_bytes == 0);
+	assert(term.kgr->cache_write_offset == 0);
+	assert(term.kgr->total_bytes == 0);
+	assert(term.kgr->images == NULL && term.kgr->placements == NULL);
+	kitty_graphics_max_bytes = saved_max;
+}
+
+static void test_cold_cache_valid_retransmit_and_animation(void)
+{
+	size_t saved_max = kitty_graphics_max_bytes;
+	kitty_graphics_max_bytes = 4u * 4u * 4u;
+	setup_term(4, 2, 4, 4);
+
+	test_send_4x4_rgb(400, 15);
+	KittyImage *old400 = test_find_image(term.kgr, 400);
+	uint32_t oldpix[16];
+	test_save_pixels(old400, oldpix);
+	test_send_4x4_rgb(401, 80);
+	old400 = test_find_image(term.kgr, 400);
+	assert(old400 && old400->cached && old400->cache_valid && old400->cache_offset == 0);
+	assert(term.kgr->cache_write_offset == 4u * 4u * 4u);
+	uint64_t old_seq = old400->seq;
+
+	/* Same-ID retransmission replaces the image with no valid disk backing.
+	 * The allocator may reuse the old object's address, so compare sequences. */
+	test_send_4x4_rgb(400, 200);
+	KittyImage *fresh400 = test_find_image(term.kgr, 400);
+	assert(fresh400 && fresh400->seq != old_seq);
+	assert(!fresh400->cached && fresh400->pixels != NULL && !fresh400->cache_valid);
+	uint32_t newpix[16];
+	test_save_pixels(fresh400, newpix);
+	assert(memcmp(newpix, oldpix, sizeof newpix) != 0);
+	assert(term.kgr->cache_write_offset == 2u * 4u * 4u * 4u);
+	assert(term.kgr->cache_bytes == 4u * 4u * 4u);
+
+	send_apc_payload("a=d,d=I,i=401", NULL, 0);
+	assert(test_find_image(term.kgr, 401) == NULL);
+	assert(term.kgr->cache_bytes == 0);
+	assert(term.kgr->total_bytes == 4u * 4u * 4u);
+
+	long long wchar_before = test_proc_io_wchar();
+	test_send_4x4_rgb(402, 240);
+	long long wchar_after = test_proc_io_wchar();
+	assert(wchar_after - wchar_before == (long long)(4u * 4u * 4u));
+	fresh400 = test_find_image(term.kgr, 400);
+	assert(fresh400 && fresh400->cached && fresh400->cache_valid);
+	assert(fresh400->pixels == NULL);
+	assert(fresh400->cache_offset == 2u * 4u * 4u * 4u);
+	assert(term.kgr->cache_write_offset == 3u * 4u * 4u * 4u);
+	assert(term.kgr->cache_bytes == 4u * 4u * 4u);
+
+	reset_replies();
+	send_apc_payload("a=p,i=400,p=1,U=1,c=2,r=2,C=1", NULL, 0);
+	assert(strcmp(reply_buf, "\033_Gi=400,p=1;OK\033\\") == 0);
+	fresh400 = test_find_image(term.kgr, 400);
+	assert(fresh400 && !fresh400->cached && fresh400->pixels != NULL);
+	assert(fresh400->cache_valid && fresh400->cache_offset == 2u * 4u * 4u * 4u);
+	assert(memcmp(fresh400->pixels, newpix, sizeof newpix) == 0);
+	assert(memcmp(fresh400->pixels, oldpix, sizeof oldpix) != 0);
+
+	/* Converting a cold static image to animation clears its static backing. */
+	kgr_clear(term.kgr);
+	test_send_4x4_rgb(410, 30);
+	KittyImage *im410 = test_find_image(term.kgr, 410);
+	uint32_t basepix[16];
+	test_save_pixels(im410, basepix);
+	test_send_4x4_rgb(411, 110);
+	im410 = test_find_image(term.kgr, 410);
+	assert(im410 && im410->cached && im410->cache_valid);
+
+	unsigned char green[3] = { 0, 255, 0 };
+	reset_replies();
+	send_apc_payload("a=f,i=410,f=24,s=1,v=1,x=0,y=0,z=50", green, sizeof green);
+	assert(strstr(reply_buf, "i=410,r=2;OK") != NULL);
+	im410 = test_find_image(term.kgr, 410);
+	assert(im410 && !im410->cached && im410->pixels != NULL);
+	assert(!im410->cache_valid);
+	assert(im410->frame_count == 2 && im410->frames != NULL);
+	assert(im410->frames[0].pixels != NULL && im410->frames[1].pixels != NULL);
+	assert(memcmp(im410->frames[0].pixels, basepix, sizeof basepix) == 0);
+	assert(((uint32_t *)im410->frames[1].pixels)[0] == 0xff00ff00u);
+	assert(test_cold_bytes(term.kgr) == term.kgr->cache_bytes);
+	assert(test_resident_bytes(term.kgr) == term.kgr->total_bytes);
+
+	kitty_graphics_max_bytes = saved_max;
+	kgr_clear(term.kgr);
 }
 
 static void test_scaling_and_layout(void)
@@ -1262,10 +1900,23 @@ static void test_cursor_on_placeholder_row(void)
 int main(void)
 {
 	#if KITTY_GRAPHICS_PATCH
+	/* Fresh managers must not mistake stdin for an open backing file. */
+	KittyGraphics *fresh = kgr_create();
+	assert(fresh->cache_fd == -1);
+	int stdin_flags = fcntl(STDIN_FILENO, F_GETFD);
+	kgr_destroy(fresh);
+	assert(fcntl(STDIN_FILENO, F_GETFD) == stdin_flags);
 	test_queries_and_suppression();
 	test_formats_compression_chunking();
 	test_media_and_security();
 	test_ids_lru_and_transient();
+	test_cold_cache_reuse_render();
+	test_cold_cache_accounting_and_clear();
+	test_cold_cache_ring_wrap();
+	test_cold_cache_animation_and_unsupported();
+	test_cold_cache_valid_restore_evict_reuse();
+	test_cold_cache_valid_ring_overwrite();
+	test_cold_cache_valid_retransmit_and_animation();
 	test_scaling_and_layout();
 	test_cursor_and_deletions();
 	test_zindex_layers();
@@ -1276,8 +1927,9 @@ int main(void)
 	test_relative_placements();
 	test_animations();
 	puts("PASS: Kitty Graphics Protocol (queries, formats, indexed f=8/16, zlib, PNG, chunking, "
-	     "media security, IDs/LRU/transient, scaling, layout, cursor, deletions, 3-layer z-index, "
-	     "Unicode placeholders z=-1, relative placements, animations, Yazi tiled placements)");
+	     "media security, IDs/LRU/transient, cold cache reuse/ring/accounting/validity, scaling, layout, "
+	     "cursor, deletions, 3-layer z-index, Unicode placeholders z=-1, relative placements, "
+	     "animations, Yazi tiled placements)");
 	#else
 	puts("PASS: Kitty graphics disabled build");
 	#endif

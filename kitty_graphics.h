@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include <pixman.h>
 
 /* Layer bitmask for Kitty Graphics z-index compositing.
@@ -40,6 +41,9 @@ typedef struct KittyImage {
 	int width, height;
 	unsigned char *pixels; /* premultiplied PIXMAN_a8r8g8b8 (aliases frames[current_frame].pixels when frame_count > 0) */
 	size_t bytes;
+	int cached;           /* static pixels are nonresident, backed by the file */
+	int cache_valid;      /* disk copy stays valid even while pixels are resident */
+	off_t cache_offset;
 	int opaque;
 	int transient;
 	int refcount;
@@ -88,7 +92,10 @@ struct KittyGraphics {
 	KittyImage *images_tail;
 	KittyPlacement *placements;
 	KittyPlacement *placements_tail;
-	size_t total_bytes;
+	size_t total_bytes;  /* resident decoded pixels only */
+	int cache_fd;        /* one anonymous, disk-backed file per manager */
+	size_t cache_bytes;  /* nonresident decoded pixels only */
+	size_t cache_write_offset;
 	size_t scaled_bytes;
 	uint32_t next_id;
 	uint64_t next_seq;
