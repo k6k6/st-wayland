@@ -394,6 +394,168 @@ static void cursorrestoration(void)
 	free(reference); free(optimized);
 }
 
+static void preeditoverflow(void)
+{
+	size_t size = buffers[0].size;
+	unsigned char *baseline = xmalloc(size), *drawnbuf = xmalloc(size);
+	PreeditCell wide[9];
+	PreeditLayout lay;
+	int i, total_w = 0, used;
+
+	if (!setlocale(LC_CTYPE, "") || wcwidth(0x4e2d) != 2)
+		if (!setlocale(LC_CTYPE, "C.UTF-8") || wcwidth(0x4e2d) != 2)
+			setlocale(LC_CTYPE, "en_US.UTF-8");
+	assert(wcwidth(0x4e2d) == 2);
+
+	/* 8 wide CJK cells (16 cols) + 1 trailing IM cursor cell (1 col) = 17 cols */
+	for (i = 0; i < 8; i++) {
+		wide[i] = (PreeditCell){ .u = 0x4e00 + i, .w = 2, .col = total_w, .rev = 0 };
+		total_w += 2;
+	}
+	wide[8] = (PreeditCell){ .u = ' ', .w = 1, .col = total_w, .rev = 1 };
+	total_w += 1;
+
+	/* Normal fit: stays at cursor column. */
+	lay = preedit_layout(wide, 5, 9, 4, 4, 24);
+	assert(lay.first == 0 && lay.last == 5 && !lay.has_left && !lay.has_right && lay.start_x == 4);
+
+	/* End-of-line overflow: shifts left flush with the right edge. */
+	lay = preedit_layout(wide, 5, 9, 4, 23, 24);
+	assert(lay.first == 0 && lay.last == 5 && !lay.has_left && !lay.has_right && lay.start_x == 15);
+
+	/* Wider than terminal (17 > 10): sliding window follows IM cursor. */
+	lay = preedit_layout(wide, 9, total_w, 8, 9, 10); /* cursor at end */
+	assert(lay.last == 9 && lay.first <= 8 && lay.has_left && !lay.has_right);
+	for (used = 0, i = lay.first; i < lay.last; i++) used += wide[i].w;
+	assert(lay.start_x + lay.has_left + used == 10);
+
+	lay = preedit_layout(wide, 9, total_w, -1, 9, 10); /* hidden cursor -> tail */
+	assert(lay.last == 9 && lay.has_left && !lay.has_right);
+	for (used = 0, i = lay.first; i < lay.last; i++) used += wide[i].w;
+	assert(lay.start_x + lay.has_left + used == 10);
+
+	lay = preedit_layout(wide, 9, total_w, 0, 9, 10); /* cursor at start */
+	assert(lay.first == 0 && lay.last < 9 && !lay.has_left && lay.has_right && lay.start_x == 0);
+
+	lay = preedit_layout(wide, 9, total_w, 4, 9, 10); /* cursor in middle */
+	assert(lay.first <= 4 && 4 < lay.last && lay.has_left && lay.has_right);
+	for (used = 0, i = lay.first; i < lay.last; i++) used += wide[i].w;
+	assert(lay.start_x >= 0 && lay.start_x + lay.has_left + used + lay.has_right <= 10);
+
+	/* Edge reclaim: expansion hitting index 0 drops redundant left indicator. */
+	lay = preedit_layout(wide, 6, 12, 2, 9, 10);
+	assert(lay.first == 0 && lay.last < 6 && !lay.has_left && lay.has_right && lay.start_x == 0);
+
+	/* Narrow terminal stress check (cols 1..4): never overflows, cursor visible if it fits. */
+	for (int cols = 1; cols <= 4; cols++) {
+		for (int cidx = -1; cidx < 9; cidx++) {
+			lay = preedit_layout(wide, 9, total_w, cidx, cols - 1, cols);
+			assert(0 <= lay.first && lay.first <= lay.last && lay.last <= 9);
+			for (used = 0, i = lay.first; i < lay.last; i++) used += wide[i].w;
+			assert(lay.start_x >= 0);
+			assert(lay.start_x + lay.has_left + used + lay.has_right <= cols);
+			if (cidx >= 0 && wide[cidx].w <= cols)
+				assert(lay.first <= cidx && cidx < lay.last);
+		}
+	}
+
+	/* End-to-end rendering at the bottom-right cell + full row restoration. */
+	selclear();
+	win.mode = MODE_VISIBLE | MODE_FOCUSED;
+	win.cursor = 2;
+	curbuf = NULL; lastbuf = &buffers[0]; lastbuf->busy = 0; forcedraw = 1;
+	memset(dirty, 1, sizeof dirty);
+	assert(xstartdraw());
+	drawregion(0, 0, COLS, ROWS);
+	xdrawcursor(COLS - 1, ROWS - 1, cells[ROWS - 1][COLS - 1],
+			COLS - 1, ROWS - 1, cells[ROWS - 1][COLS - 1]
+			#if LIGATURES_PATCH
+			, lines[ROWS - 1], COLS
+			#endif
+	);
+	memcpy(baseline, curbuf->data, size);
+	nreported = 0; present();
+	if (lastbuf) lastbuf->busy = 0;
+
+	/* 4 CJK chars (8 cols) + trailing cursor (1 col) = 9 cols at cx = COLS - 1. */
+	ime.preedit = xstrdup("\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C");
+	ime.pre_begin = 12; ime.pre_end = 12;
+	forcedraw = 1;
+	assert(xstartdraw());
+	drawregion(0, 0, COLS, ROWS);
+	xdrawcursor(COLS - 1, ROWS - 1, cells[ROWS - 1][COLS - 1],
+			COLS - 1, ROWS - 1, cells[ROWS - 1][COLS - 1]
+			#if LIGATURES_PATCH
+			, lines[ROWS - 1], COLS
+			#endif
+	);
+	assert(ime.row == ROWS - 1 && ime.col == COLS - 9 && ime.ncells == 9);
+	memcpy(drawnbuf, curbuf->data, size);
+	assert(memcmp(drawnbuf, baseline, size) != 0);
+	nreported = 0; present();
+	if (lastbuf) lastbuf->busy = 0;
+
+	/* Hidden cursor: 8 cols flush right. */
+	ime.pre_begin = ime.pre_end = -1;
+	forcedraw = 1;
+	assert(xstartdraw());
+	drawregion(0, 0, COLS, ROWS);
+	xdrawcursor(COLS - 1, ROWS - 1, cells[ROWS - 1][COLS - 1],
+			COLS - 1, ROWS - 1, cells[ROWS - 1][COLS - 1]
+			#if LIGATURES_PATCH
+			, lines[ROWS - 1], COLS
+			#endif
+	);
+	assert(ime.row == ROWS - 1 && ime.col == COLS - 8 && ime.ncells == 8);
+	nreported = 0; present();
+	if (lastbuf) lastbuf->busy = 0;
+
+	/* Wider than terminal (14 CJK chars = 28 cols > COLS=24): end, start, mid. */
+	free(ime.preedit);
+	ime.preedit = xstrdup(
+		"\xE4\xB8\x80\xE4\xBA\x8C\xE4\xB8\x89\xE5\x9B\x9B\xE4\xBA\x94\xE5\x85\xAD\xE4\xB8\x83"
+		"\xE5\x85\xAB\xE4\xB9\x9D\xE5\x8D\x81\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C");
+	int cursor_positions[] = { 42, 0, 21, -1 };
+	for (i = 0; i < (int)LEN(cursor_positions); i++) {
+		ime.pre_begin = ime.pre_end = cursor_positions[i];
+		forcedraw = 1;
+		assert(xstartdraw());
+		drawregion(0, 0, COLS, ROWS);
+		xdrawcursor(COLS - 1, ROWS - 1, cells[ROWS - 1][COLS - 1],
+				COLS - 1, ROWS - 1, cells[ROWS - 1][COLS - 1]
+				#if LIGATURES_PATCH
+				, lines[ROWS - 1], COLS
+				#endif
+		);
+		assert(ime.row == ROWS - 1 && ime.col >= 0 && ime.ncells > 0);
+		assert(ime.col + ime.ncells <= COLS);
+		if (cursor_positions[i] == 42 || cursor_positions[i] == -1)
+			assert(ime.col + ime.ncells == COLS);
+		if (cursor_positions[i] == 0)
+			assert(ime.col == 0);
+		nreported = 0; present();
+		if (lastbuf) lastbuf->busy = 0;
+	}
+
+	/* Clearing preedit restores the entire overwritten row cleanly without forcedraw. */
+	ime_clearpreedit();
+	forcedraw = 0;
+	assert(xstartdraw());
+	drawregion(0, 0, COLS, ROWS);
+	xdrawcursor(COLS - 1, ROWS - 1, cells[ROWS - 1][COLS - 1],
+			COLS - 1, ROWS - 1, cells[ROWS - 1][COLS - 1]
+			#if LIGATURES_PATCH
+			, lines[ROWS - 1], COLS
+			#endif
+	);
+	memcpy(drawnbuf, curbuf->data, size);
+	assert(!memcmp(drawnbuf, baseline, size));
+	nreported = 0; present();
+	if (lastbuf) lastbuf->busy = 0;
+
+	free(baseline); free(drawnbuf);
+}
+
 /* One frame the way run() produces it, released at once by the compositor. */
 static int frame(void)
 {
@@ -1884,7 +2046,7 @@ int main(void)
 	}
 	sparse(); regions(); copying();
 	hiddencolorglyph();
-	cursorrestoration(); elision(); framepacing(); trimming();
+	cursorrestoration(); preeditoverflow(); elision(); framepacing(); trimming();
 	#if LIGATURES_PATCH
 	idlecache();
 	#endif

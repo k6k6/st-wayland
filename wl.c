@@ -3956,31 +3956,147 @@ textinput_setrect(int x, int y)
 			MAX(1, (int)(pw / xw.scale)), MAX(1, (int)(ph / xw.scale)));
 }
 
+typedef struct {
+	Rune u;
+	int w;
+	int col;
+	int rev;
+} PreeditCell;
+
+typedef struct {
+	int first, last;
+	int has_left, has_right;
+	int start_x;
+} PreeditLayout;
+
+static PreeditLayout
+preedit_layout(const PreeditCell *items, int nitems, int total_w,
+		int cursor_idx, int cx, int cols)
+{
+	PreeditLayout lay = { 0, nitems, 0, 0, cx };
+
+	if (cols <= 0 || nitems <= 0) {
+		lay.last = 0;
+		lay.start_x = 0;
+		return lay;
+	}
+	LIMIT(cx, 0, cols - 1);
+
+	if (total_w <= cols) {
+		lay.start_x = (cx + total_w <= cols) ? cx : (cols - total_w);
+		return lay;
+	}
+
+	/* Preedit is wider than the terminal: horizontal sliding window. */
+	{
+		int ind = (cols >= 4) ? 1 : 0;
+		int avail = cols - ind;
+		int mid_avail = cols - 2 * ind;
+		int r_first = nitems, r_used = 0;
+		int l_last = 0, l_used = 0;
+		int used = 0;
+
+		while (r_first > 0 && r_used + items[r_first - 1].w <= avail) {
+			r_first--;
+			r_used += items[r_first].w;
+		}
+		while (l_last < nitems && l_used + items[l_last].w <= avail) {
+			l_used += items[l_last].w;
+			l_last++;
+		}
+
+		if (cursor_idx < 0 ||
+		    (cursor_idx >= r_first &&
+		     items[cursor_idx].col >= total_w - cols / 2)) {
+			lay.first = r_first;
+			lay.last = nitems;
+			used = r_used;
+		} else if (cursor_idx < l_last &&
+		           items[cursor_idx].col + items[cursor_idx].w <= cols / 2) {
+			lay.first = 0;
+			lay.last = l_last;
+			used = l_used;
+		} else if (items[cursor_idx].w <= mid_avail) {
+			int left_w = 0, right_w = 0;
+
+			lay.first = cursor_idx;
+			lay.last = cursor_idx + 1;
+			used = items[cursor_idx].w;
+			for (;;) {
+				int can_left = (lay.first > 0 && used + items[lay.first - 1].w <= mid_avail);
+				int can_right = (lay.last < nitems && used + items[lay.last].w <= mid_avail);
+				if (!can_left && !can_right)
+					break;
+				if (can_left && (!can_right || left_w <= right_w)) {
+					lay.first--;
+					used += items[lay.first].w;
+					left_w += items[lay.first].w;
+				} else {
+					used += items[lay.last].w;
+					right_w += items[lay.last].w;
+					lay.last++;
+				}
+			}
+			/* Reclaim indicator column if expansion reached an edge. */
+			if (lay.first == 0) {
+				while (lay.last < nitems && used + items[lay.last].w <= avail) {
+					used += items[lay.last].w;
+					lay.last++;
+				}
+			} else if (lay.last == nitems) {
+				while (lay.first > 0 && used + items[lay.first - 1].w <= avail) {
+					lay.first--;
+					used += items[lay.first].w;
+				}
+			}
+		} else {
+			lay.first = lay.last = 0;
+			used = 0;
+		}
+
+		lay.has_left = (ind && lay.first > 0);
+		lay.has_right = (ind && lay.last < nitems);
+		if (lay.first == 0 && lay.last < nitems)
+			lay.start_x = 0;
+		else if (lay.first > 0 && lay.last == nitems)
+			lay.start_x = cols - (used + lay.has_left);
+		else
+			lay.start_x = (cols - (used + lay.has_left + lay.has_right)) / 2;
+		if (lay.start_x < 0)
+			lay.start_x = 0;
+	}
+	return lay;
+}
+
 /*
- * Draw the preedit string over the cursor row, starting at the cursor cell.
+ * Draw the preedit string over the cursor row.
+ * Normally starts at the cursor cell; if it would overflow the right edge,
+ * shifts left to stay flush with the right edge, and if wider than the
+ * terminal itself, shows a horizontal sliding window around the IM cursor.
  * Characters are underlined; the cell holding the IM cursor is reversed.
  */
 static void
 drawpreedit(int cx, int cy)
 {
+	PreeditCell stackbuf[256], *items = stackbuf;
+	PreeditLayout lay;
 	Glyph g;
 	mbstate_t mbs;
 	wchar_t wc;
 	size_t n, len, off;
-	int x, w, cursorcell = -1, byteoff;
+	int nitems = 0, total_w = 0, cursor_idx = -1;
+	int x, i, w, byteoff;
 
-	if (!ime.preedit || !BETWEEN(cy, 0, term.row - 1))
+	if (!ime.preedit || !BETWEEN(cy, 0, term.row - 1) || term.col <= 0)
 		return;
+	LIMIT(cx, 0, term.col - 1);
 
-	memset(&g, 0, sizeof g);
-	g.fg = defaultfg;
-	g.bg = defaultbg;
-	g.mode = ATTR_UNDERLINE;
+	len = strlen(ime.preedit);
+	if (len + 1 > LEN(stackbuf))
+		items = xmalloc((len + 1) * sizeof(*items));
 
 	memset(&mbs, 0, sizeof mbs);
-	len = strlen(ime.preedit);
-	x = cx;
-	for (off = 0; off < len && x < term.col; off += n) {
+	for (off = 0; off < len; off += n) {
 		n = mbrtowc(&wc, ime.preedit + off, len - off, &mbs);
 		if (n == (size_t)-1 || n == (size_t)-2) {
 			memset(&mbs, 0, sizeof mbs);
@@ -3994,30 +4110,67 @@ drawpreedit(int cx, int cy)
 			w = 1;
 		if (w == 0)
 			continue; /* combining marks: skip */
-		if (x + w > term.col)
-			break;
-		byteoff = off;
-		g.u = wc;
-		g.mode = ATTR_UNDERLINE | (w == 2 ? ATTR_WIDE : 0);
+		byteoff = (int)off;
+		items[nitems].u = (Rune)wc;
+		items[nitems].w = w;
+		items[nitems].col = total_w;
+		items[nitems].rev = 0;
 		if (ime.pre_begin >= 0 && byteoff >= ime.pre_begin &&
 		    (byteoff < ime.pre_end || ime.pre_begin == ime.pre_end) &&
-		    cursorcell < 0) {
-			g.mode |= ATTR_REVERSE;
-			cursorcell = x;
+		    cursor_idx < 0) {
+			items[nitems].rev = 1;
+			cursor_idx = nitems;
 		}
-		xdrawglyph(g, x, cy);
-		x += w;
+		total_w += w;
+		nitems++;
 	}
 	/* IM cursor at the end of the preedit: show an empty reversed cell */
-	if (cursorcell < 0 && ime.pre_begin >= 0 && x < term.col) {
-		g.u = ' ';
-		g.mode = ATTR_REVERSE;
+	if (cursor_idx < 0 && ime.pre_begin >= 0) {
+		items[nitems].u = ' ';
+		items[nitems].w = 1;
+		items[nitems].col = total_w;
+		items[nitems].rev = 1;
+		cursor_idx = nitems;
+		total_w += 1;
+		nitems++;
+	}
+
+	lay = preedit_layout(items, nitems, total_w, cursor_idx, cx, term.col);
+
+	memset(&g, 0, sizeof g);
+	g.fg = defaultfg;
+	g.bg = defaultbg;
+
+	x = lay.start_x;
+	if (lay.has_left && x < term.col) {
+		g.u = '<';
+		g.mode = ATTR_UNDERLINE | ATTR_FAINT;
 		xdrawglyph(g, x, cy);
 		x++;
 	}
+	for (i = lay.first; i < lay.last; i++) {
+		if (x + items[i].w > term.col)
+			break;
+		g.u = items[i].u;
+		g.mode = ATTR_UNDERLINE | (items[i].w == 2 ? ATTR_WIDE : 0);
+		if (items[i].rev)
+			g.mode |= ATTR_REVERSE;
+		xdrawglyph(g, x, cy);
+		x += items[i].w;
+	}
+	if (lay.has_right && x < term.col) {
+		g.u = '>';
+		g.mode = ATTR_UNDERLINE | ATTR_FAINT;
+		xdrawglyph(g, x, cy);
+		x++;
+	}
+
 	ime.row = cy;
-	ime.col = cx;
-	ime.ncells = x - cx;
+	ime.col = lay.start_x;
+	ime.ncells = x - lay.start_x;
+
+	if (items != stackbuf)
+		free(items);
 }
 
 /*
